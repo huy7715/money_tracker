@@ -3,7 +3,7 @@ from flask_socketio import SocketIO, emit
 import csv
 import io
 from money_tracker.backend.manager import FinanceManager
-from money_tracker.backend.ai_service import AIService
+from money_tracker.backend.security import VaultSecurityError
 import os
 import subprocess
 import json
@@ -14,6 +14,37 @@ import threading
 app = Flask(__name__)
 socketio = SocketIO(app, cors_allowed_origins="*")
 
+# Pick up template edits without a restart (keeps HTML/JS in sync while developing)
+app.config['TEMPLATES_AUTO_RELOAD'] = True
+app.jinja_env.auto_reload = True
+
+_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+
+
+def _asset_version():
+    """Cache-busting token for CSS/JS, derived from the newest file modification time"""
+    latest = 0.0
+    for relative in ('css/style.css', 'js/script.js'):
+        try:
+            latest = max(latest, os.path.getmtime(os.path.join(_STATIC_DIR, relative)))
+        except OSError:
+            continue
+    return str(int(latest))
+
+
+@app.context_processor
+def inject_asset_version():
+    """Let templates append ?v=<mtime> so updated assets are never served from a stale cache"""
+    return {'asset_version': _asset_version()}
+
+
+@app.after_request
+def cache_static_assets(response):
+    """Let the browser cache CSS/JS so reloads are instant (skipped while debugging)"""
+    if not app.debug and request.path.startswith('/static/'):
+        response.headers['Cache-Control'] = 'public, max-age=86400'
+    return response
+
 # Determine database path: works for both dev (.py) and frozen (.exe)
 if getattr(sys, 'frozen', False):
     # Running as PyInstaller .exe — DB sits next to the .exe
@@ -23,15 +54,6 @@ else:
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 manager = FinanceManager(db_path=os.path.join(root_dir, 'money_tracker.db'))
-
-# Singleton AI Service (avoid re-creating per request)
-_ai_service = None
-def get_ai_service():
-    global _ai_service
-    if _ai_service is None:
-        from money_tracker.backend.ai_service import AIService
-        _ai_service = AIService()
-    return _ai_service
 
 # Cache for recurring contribution check with thread-safety
 _last_contribution_check = None
@@ -197,14 +219,16 @@ def get_data():
     # Auto-process recurring savings (cached to run only once per day)
     check_and_process_contributions()
     
-    # Return data for selected month
+    # Return data for selected month (plus the month list, so the page needs one less request)
     balance = manager.get_balance(effective_month)
     transactions = manager.get_recent_transactions(effective_month)
     all_time = manager.get_all_time_stats()
     return jsonify({
+        'month': effective_month,
         'balance': balance,
         'transactions': [vars(t) for t in transactions],
-        'all_time': all_time
+        'all_time': all_time,
+        'available_months': manager.get_available_months()
     })
 
 @app.route('/api/available-months')
@@ -214,9 +238,18 @@ def get_available_months():
 
 @app.route('/export')
 def export_data():
-    month = request.args.get('month')  # Support filtering by month
-    transactions = manager.get_recent_transactions(month)
-    
+    """Download transactions as an Excel-friendly CSV.
+
+    Accepts the same filters as /api/transactions/filter, so the file matches what
+    the user sees on screen. With no filter params it exports the whole history.
+    """
+    try:
+        filters = _parse_transaction_filters()
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+
+    transactions = manager.get_transactions_for_export(**filters)
+
     # Generate CSV
     def generate():
         # Excel needs BOM to recognize UTF-8
@@ -247,70 +280,233 @@ def export_data():
 
     # Return as stream
     response = Response(generate(), mimetype='text/csv')
-    filename = f"transactions_{month}.csv" if month else "transactions.csv"
+    filename = _export_filename(filters)
     response.headers.set("Content-Disposition", "attachment", filename=filename)
     return response
 
-@app.route('/api/magic-assistant', methods=['POST'])
-def magic_assistant():
-    data = request.json
-    text = data.get('text')
-    if not text:
-        return jsonify({'error': 'Không có văn bản'}), 400
-    
+
+# Vault endpoints
+@app.route('/api/vault', methods=['GET'])
+def get_vault_entries():
     try:
-        result = get_ai_service().parse_magic_prompt(text)
-        return jsonify(result)
+        return jsonify({'success': True, 'data': manager.get_vault_credentials()})
+    except VaultSecurityError as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'success': False, 'error': str(e)}), 500
 
-@app.route('/api/ai-parse', methods=['POST'])
-def ai_parse():
-    data = request.json
-    text = data.get('text')
-    if not text:
-        return jsonify({'error': 'Không có văn bản'}), 400
-    
+
+@app.route('/api/vault', methods=['POST'])
+def create_vault_entry():
+    data = request.json or {}
     try:
-        result = get_ai_service().parse_transaction(text)
-        return jsonify(result)
+        credential_id = manager.create_vault_credential(
+            service_name=data.get('service_name'),
+            account_username=data.get('account_username'),
+            password=data.get('password'),
+            notes=data.get('notes'),
+            website=data.get('website')
+        )
+        socketio.emit('data_updated', {'type': 'vault', 'action': 'create'})
+        return jsonify({'success': True, 'id': credential_id}), 201
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except VaultSecurityError as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'success': False, 'error': str(e)}), 500
 
-@app.route('/api/ai/bulk-extract', methods=['POST'])
-def ai_bulk_extract():
-    data = request.json
-    text = data.get('text')
-    if not text:
-        return jsonify({'error': 'Không có văn bản'}), 400
-    
+
+@app.route('/api/vault/<int:credential_id>', methods=['PUT'])
+def update_vault_entry(credential_id):
+    data = request.json or {}
     try:
-        result = get_ai_service().extract_bulk_transactions(text)
-        return jsonify(result)
+        manager.update_vault_credential(
+            credential_id=credential_id,
+            service_name=data.get('service_name'),
+            account_username=data.get('account_username'),
+            password=data.get('password'),
+            notes=data.get('notes'),
+            website=data.get('website')
+        )
+        socketio.emit('data_updated', {'type': 'vault', 'action': 'update'})
+        return jsonify({'success': True})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except VaultSecurityError as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 
+@app.route('/api/vault/<int:credential_id>', methods=['DELETE'])
+def delete_vault_entry(credential_id):
+    try:
+        manager.delete_vault_credential(credential_id)
+        socketio.emit('data_updated', {'type': 'vault', 'action': 'delete'})
+        return jsonify({'success': True})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
 
-@app.route('/api/switch-model', methods=['POST'])
-def switch_model():
-    data = request.json
-    provider = data.get('provider')
-    if not provider:
-        return jsonify({'error': 'Chưa chọn nhà cung cấp'}), 400
-    
-    from money_tracker.backend.ai_service import AIService
-    if AIService.set_provider(provider):
-        return jsonify({'success': True, 'provider': AIService.get_active_provider()})
+
+@app.route('/api/vault/<int:credential_id>/reveal', methods=['POST'])
+def reveal_vault_entry_password(credential_id):
+    try:
+        result = manager.reveal_vault_password(credential_id)
+        return jsonify({'success': True, 'data': result})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except VaultSecurityError as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+def _parse_amount(value):
+    """Safely parse an optional numeric query parameter (VND amounts)"""
+    if value in (None, ''):
+        return None
+    try:
+        return float(str(value).replace(',', '').replace(' ', ''))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_transaction_filters():
+    """Read the smart-filter query params shared by the filter API and the CSV export"""
+    start_date = request.args.get('from')
+    end_date = request.args.get('to')
+
+    # Accept both full dates (YYYY-MM-DD) and months (YYYY-MM)
+    if start_date and len(start_date) == 7:
+        start_date = f"{start_date}-01"
+    if end_date and len(end_date) == 7:
+        end_date = f"{end_date}-31"
+
+    return {
+        'start_date': start_date,
+        'end_date': end_date,
+        'months': [m for m in request.args.getlist('month') if m],
+        'tx_type': request.args.get('type'),
+        'category': request.args.get('category'),
+        'min_amount': _parse_amount(request.args.get('min')),
+        'max_amount': _parse_amount(request.args.get('max')),
+        'keyword': request.args.get('q') or None
+    }
+
+
+def _export_filename(filters):
+    """File name that reflects the exported range/filters (single month keeps the old name)"""
+    months = sorted(filters.get('months') or [])
+    if len(months) == 1:
+        parts = [months[0]]
+    elif months:
+        parts = [f"{months[0]}_to_{months[-1]}"]
     else:
-        return jsonify({'error': 'Nhà cung cấp không hợp lệ'}), 400
+        start = (filters.get('start_date') or '')[:7]
+        end = (filters.get('end_date') or '')[:7]
+        if start and end and start == end:
+            parts = [start]
+        elif start or end:
+            parts = [f"{start or 'begin'}_to_{end or 'now'}"]
+        else:
+            parts = ['all']
 
-@app.route('/api/ai-info')
-def get_ai_info_route():
+    if filters.get('tx_type'):
+        parts.append(filters['tx_type'])
+    if filters.get('category'):
+        parts.append(str(filters['category']).replace(' ', '_'))
+    if filters.get('keyword'):
+        parts.append('search')
+    if filters.get('min_amount') is not None or filters.get('max_amount') is not None:
+        parts.append('amount')
+
+    return 'transactions_' + '_'.join(parts) + '.csv'
+
+
+@app.route('/api/transactions/filter')
+def filter_transactions():
+    """Smart transaction filter: month range, type, category, amount, keyword, sorting"""
     try:
-        return jsonify(get_ai_service().get_model_info())
+        result = manager.filter_transactions(
+            limit=request.args.get('limit', 500, type=int) or 500,
+            sort=request.args.get('sort', 'date_desc'),
+            **_parse_transaction_filters()
+        )
+        return jsonify({'success': True, **result})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/suggest-category')
+def suggest_category():
+    """Suggest categories for a description, learned from past transactions"""
+    try:
+        q = request.args.get('q', '')
+        tx_type = request.args.get('type')
+        
+        # Load user feedback from database for learning
+        user_feedback = {}
+        try:
+            totals = {}
+            for row in manager.storage.get_category_feedback():
+                category = row.get('category')
+                if not category:
+                    continue
+                totals[category] = totals.get(category, 0) + int(row.get('acceptance') or 0)
+            # Collapse history into a single accepted (+1) / rejected (-1) signal per category
+            user_feedback = {
+                category: (1 if total > 0 else -1 if total < 0 else 0)
+                for category, total in totals.items()
+            }
+        except Exception:
+            user_feedback = {}
+        
+        result = manager.suggest_category(
+            q,
+            tx_type=tx_type,
+            user_feedback=user_feedback if user_feedback else None
+        )
+        return jsonify({'success': True, **result})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/category-feedback', methods=['POST'])
+def category_feedback():
+    """Record user accept/reject feedback on a category suggestion.
+    
+    Expected JSON: {description: '...', category: '...', accepted: true|false}
+    """
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'success': False, 'error': 'No data provided'}), 400
+        
+        description = (data.get('description') or '').strip()
+        category = (data.get('category') or '').strip()
+        accepted = bool(data.get('accepted', False))
+
+        if not description or not category:
+            return jsonify({
+                'success': False,
+                'error': 'description and category are required'
+            }), 400
+
+        manager.storage.record_category_feedback(description, category, accepted)
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/spending-insights')
+def spending_insights():
+    """Monthly spending ranking - shows which month was spent the most"""
+    try:
+        months = request.args.get('months', 24, type=int)
+        return jsonify({'success': True, **manager.get_spending_insights(months)})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 # Budget endpoints
 @app.route('/api/budget', methods=['POST'])
@@ -423,6 +619,7 @@ def handle_assets():
     # POST - Create new asset
     data = request.json
     try:
+        # 1. Create the asset
         new_id = manager.storage.add_asset(
             name=data['name'],
             type=data['type'],
@@ -432,12 +629,58 @@ def handle_assets():
             start_date=data.get('start_date'),
             end_date=data.get('end_date'),
             auto_contribution=data.get('auto_contribution', 0),
-            last_updated_month=data.get('last_updated_month')
+            last_updated_month=data.get('last_updated_month'),
+            units=data.get('units', 0),
+            purchase_price=data.get('purchase_price', 0),
+            current_nav=data.get('current_nav', 0)
         )
-        if new_id:
-            return jsonify({'success': True, 'id': new_id})
-        else:
+        
+        if not new_id:
             return jsonify({'success': False, 'error': 'Tên tài sản đã tồn tại'}), 400
+
+        # 2. Deduct from source asset if provided
+        source_id = data.get('source_asset_id')
+        if source_id and data.get('amount'):
+            try:
+                manager.transfer(
+                    amount=float(data['amount']),
+                    from_asset_id=source_id,
+                    to_asset_id=new_id,
+                    description=f"Initial funding for {data['name']}",
+                    date=data.get('start_date') or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                )
+            except Exception as e:
+                print(f"Warning: Failed to process initial funding transaction: {e}")
+        
+        socketio.emit('data_updated', {'type': 'asset', 'action': 'add'})
+        return jsonify({'success': True, 'id': new_id})
+        
+    except Exception as e:
+        print(f"Error creating asset: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/assets/withdraw', methods=['POST'])
+def withdraw_asset():
+    data = request.json
+    try:
+        asset_id = data.get('asset_id')
+        target_id = data.get('target_asset_id')
+        amount = data.get('amount')
+        
+        if not asset_id or not target_id:
+            return jsonify({'success': False, 'error': 'Thiếu mã tài sản nguồn hoặc đích'}), 400
+            
+        success = manager.withdraw_asset(
+            asset_id=asset_id,
+            target_asset_id=target_id,
+            amount=float(amount) if amount else None
+        )
+        
+        if success:
+            socketio.emit('data_updated', {'type': 'asset', 'action': 'withdraw'})
+            socketio.emit('data_updated', {'type': 'transaction', 'action': 'add'})
+            return jsonify({'success': True})
+        return jsonify({'success': False, 'error': 'Withdrawal failed'}), 400
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -445,6 +688,8 @@ def handle_assets():
 def handle_asset_item(asset_id):
     if request.method == 'DELETE':
         success = manager.storage.delete_asset(asset_id)
+        if success:
+            socketio.emit('data_updated', {'type': 'asset', 'action': 'delete'})
         return jsonify({'success': success})
     
     # PUT - Update asset
@@ -460,9 +705,13 @@ def handle_asset_item(asset_id):
             start_date=data.get('start_date'),
             end_date=data.get('end_date'),
             auto_contribution=data.get('auto_contribution', 0),
-            last_updated_month=data.get('last_updated_month')
+            last_updated_month=data.get('last_updated_month'),
+            units=data.get('units', 0),
+            purchase_price=data.get('purchase_price', 0),
+            current_nav=data.get('current_nav', 0)
         )
         if success:
+            socketio.emit('data_updated', {'type': 'asset', 'action': 'update'})
             return jsonify({'success': True})
         else:
             return jsonify({'success': False, 'error': 'Cập nhật thất bại'}), 400

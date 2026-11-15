@@ -1,5 +1,6 @@
 from .storage import Storage
 from .models import Transaction, Budget
+from .security import VaultSecurity, VaultSecurityError
 from datetime import datetime
 
 class FinanceManager:
@@ -47,6 +48,32 @@ class FinanceManager:
                 
         return new_transaction
 
+    def transfer(self, amount, from_asset_id, to_asset_id, description, date=None):
+        if not date:
+            date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        # 1. Create Expense Transaction for source asset
+        self.add_transaction(
+            amount=amount,
+            category="Transfer",
+            type="expense",
+            description=f"Transfer Out: {description}",
+            date=date,
+            asset_id=from_asset_id
+        )
+        
+        # 2. Create Income Transaction for destination asset
+        self.add_transaction(
+            amount=amount,
+            category="Transfer",
+            type="income",
+            description=f"Transfer In: {description}",
+            date=date,
+            asset_id=to_asset_id
+        )
+        
+        return True
+
     def get_recent_transactions(self, month=None):
         if month:
             return self.storage.get_transactions_by_month(month)
@@ -57,6 +84,101 @@ class FinanceManager:
 
     def get_all_time_stats(self):
         return self.storage.get_all_time_stats()
+
+    # Credentials Vault management
+    def _normalize_vault_value(self, value):
+        if value is None:
+            return ''
+        return str(value).strip()
+
+    def _mask_password(self, plain_password):
+        if not plain_password:
+            return ''
+        return '•' * min(max(len(plain_password), 8), 16)
+
+    def get_vault_credentials(self):
+        records = self.storage.get_credentials()
+        security = VaultSecurity()
+        result = []
+
+        for record in records:
+            decrypted = security.decrypt_secret(record['encrypted_password'])
+            result.append({
+                'id': record['id'],
+                'service_name': record['service_name'],
+                'account_username': record['account_username'],
+                'website': record['website'] or '',
+                'notes': record['notes'] or '',
+                'password_mask': self._mask_password(decrypted),
+                'created_at': record['created_at'],
+                'updated_at': record['updated_at']
+            })
+
+        return result
+
+    def create_vault_credential(self, service_name, account_username, password, notes=None, website=None):
+        normalized_service = self._normalize_vault_value(service_name)
+        normalized_username = self._normalize_vault_value(account_username)
+        normalized_password = self._normalize_vault_value(password)
+
+        if not normalized_service:
+            raise ValueError('Thiếu tên dịch vụ')
+        if not normalized_username:
+            raise ValueError('Thiếu tên tài khoản')
+        if not normalized_password:
+            raise ValueError('Thiếu mật khẩu')
+
+        encrypted_password = VaultSecurity().encrypt_secret(normalized_password)
+        return self.storage.add_credential(
+            service_name=normalized_service,
+            account_username=normalized_username,
+            encrypted_password=encrypted_password,
+            notes=self._normalize_vault_value(notes) or None,
+            website=self._normalize_vault_value(website) or None
+        )
+
+    def update_vault_credential(self, credential_id, service_name, account_username, password=None, notes=None, website=None):
+        normalized_service = self._normalize_vault_value(service_name)
+        normalized_username = self._normalize_vault_value(account_username)
+
+        if not normalized_service:
+            raise ValueError('Thiếu tên dịch vụ')
+        if not normalized_username:
+            raise ValueError('Thiếu tên tài khoản')
+
+        encrypted_password = None
+        if password is not None and str(password).strip() != '':
+            encrypted_password = VaultSecurity().encrypt_secret(str(password).strip())
+
+        updated = self.storage.update_credential(
+            credential_id=credential_id,
+            service_name=normalized_service,
+            account_username=normalized_username,
+            encrypted_password=encrypted_password,
+            notes=self._normalize_vault_value(notes) or None,
+            website=self._normalize_vault_value(website) or None
+        )
+
+        if not updated:
+            raise ValueError('Không tìm thấy bản ghi vault')
+        return True
+
+    def delete_vault_credential(self, credential_id):
+        deleted = self.storage.delete_credential(credential_id)
+        if not deleted:
+            raise ValueError('Không tìm thấy bản ghi vault')
+        return True
+
+    def reveal_vault_password(self, credential_id):
+        record = self.storage.get_credential_by_id(credential_id)
+        if not record:
+            raise ValueError('Không tìm thấy bản ghi vault')
+
+        password = VaultSecurity().decrypt_secret(record['encrypted_password'])
+        return {
+            'id': record['id'],
+            'password': password
+        }
 
     def delete_transaction(self, transaction_id):
         # 1. Fetch transaction details before deletion
@@ -249,6 +371,28 @@ class FinanceManager:
                 
         return assets
 
+    def withdraw_asset(self, asset_id, target_asset_id, amount=None, description=None, date=None):
+        """Withdraw/Maturity: Move money from one asset back to another (e.g. Bank)"""
+        if not date:
+            date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        # 1. Get source asset
+        source_asset = next((a for a in self.storage.get_assets() if str(a['id']) == str(asset_id)), None)
+        if not source_asset:
+            raise ValueError(f"Source asset {asset_id} not found")
+        
+        if amount is None:
+            amount = source_asset['amount']
+            
+        if not description:
+            description = f"Withdrawal from {source_asset['name']}"
+            
+        # 2. Perform Transfer
+        # This will create two transactions and update both balances
+        self.transfer(amount, asset_id, target_asset_id, description, date)
+        
+        return True
+
     def get_goals(self, year):
         """Get all goals for a year with real-time calculated progress for auto-types."""
         goals = self.storage.get_goals(year)
@@ -297,6 +441,75 @@ class FinanceManager:
 
     def get_available_months(self):
         return self.storage.get_available_months()
+
+    # ---------- Smart filtering & spending insights ----------
+    def suggest_category(self, description, tx_type=None, user_feedback=None):
+        """Suggest the most likely category for a description using past transactions."""
+        return self.storage.suggest_category(
+            description, tx_type=tx_type, user_feedback=user_feedback
+        )
+
+    def filter_transactions(self, limit=500, sort='date_desc', **filters):
+        """Filtered transactions + aggregate summary for the smart filter panel"""
+        transactions = self.storage.filter_transactions(limit=limit, sort=sort, **filters)
+        summary = self.storage.get_filter_summary(**filters)
+        return {
+            'transactions': [vars(t) for t in transactions],
+            'summary': summary,
+            'sort': sort,
+            'limit': limit
+        }
+
+    def get_transactions_for_export(self, sort='date_desc', **filters):
+        """Every transaction matching the filters, as model objects (for CSV export)"""
+        return self.storage.filter_transactions(limit=None, sort=sort, **filters)
+
+    def get_spending_insights(self, months=24):
+        """Rank the most recent months by spending so the heaviest month is obvious"""
+        try:
+            months = max(1, min(int(months), 120))
+        except (TypeError, ValueError):
+            months = 24
+
+        totals = self.storage.get_monthly_totals(limit=months)
+        top_categories = self.storage.get_top_expense_category_by_month()
+
+        ranking = []
+        for row in totals:
+            month = row['month']
+            income = float(row['income'] or 0.0)
+            expense = float(row['expense'] or 0.0)
+            top = top_categories.get(month) or {}
+            ranking.append({
+                'month': month,
+                'income': income,
+                'expense': expense,
+                'net': income - expense,
+                'tx_count': int(row['tx_count'] or 0),
+                'top_category': top.get('category'),
+                'top_category_amount': float(top.get('total') or 0.0)
+            })
+
+        spent_months = [r for r in ranking if r['expense'] > 0]
+        total_expense = sum(r['expense'] for r in spent_months)
+        average = (total_expense / len(spent_months)) if spent_months else 0.0
+
+        # Heaviest spending month first -> answers "which month did I spend the most?"
+        by_expense = sorted(spent_months, key=lambda r: r['expense'], reverse=True)
+        for item in by_expense:
+            item['diff_from_avg'] = item['expense'] - average
+            item['percent_of_avg'] = (item['expense'] / average * 100) if average else 0.0
+
+        return {
+            'months_considered': len(ranking),
+            'months_with_spending': len(spent_months),
+            'total_expense': total_expense,
+            'average_expense': average,
+            'ranking': ranking,        # newest month first
+            'by_expense': by_expense,  # heaviest month first
+            'top_month': by_expense[0] if by_expense else None,
+            'lowest_month': by_expense[-1] if by_expense else None
+        }
 
 
 

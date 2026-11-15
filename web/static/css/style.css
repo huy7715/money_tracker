@@ -1124,16 +1124,6 @@ button:active {
     animation-delay: 0.3s;
 }
 
-.ai-assistant-section {
-    background: linear-gradient(135deg, #6366f1 0%, #a855f7 100%);
-    padding: 1.5rem;
-    border-radius: 1.25rem;
-    margin-bottom: 1.5rem;
-    color: white;
-    box-shadow: 0 10px 20px rgba(99, 102, 241, 0.2);
-    animation-delay: 0.5s;
-}
-
 /* Dynamic Budget Form Animations */
 .budget-input-group:focus-within {
     /* Sliding effect: shrink category, expand input, shrink button */
@@ -1210,111 +1200,6 @@ button:active {
     display: none;
 }
 
-/* Specific Styles for AI Section to override globals */
-.ai-container input {
-    flex: 1;
-    /* Take available space */
-    min-width: 0;
-    /* Allow shrinking below content size if needed */
-    padding: 1rem;
-    border-radius: 0.75rem;
-    border: 2px solid rgba(255, 255, 255, 0.3);
-    outline: none;
-    font-size: 1.1rem;
-    color: #1f2937 !important;
-    /* Force dark text */
-    background: white !important;
-    caret-color: var(--accent);
-    transition: all 0.3s ease;
-}
-
-.ai-container input::placeholder {
-    color: #9ca3af;
-}
-
-.ai-container input:focus {
-    border-color: white;
-    box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.2);
-}
-
-.ai-container button {
-    width: auto !important;
-    /* CRITICAL: Override global 100% width */
-    background: white;
-    color: var(--accent);
-    border: none;
-    padding: 0 1.5rem;
-    border-radius: 0.75rem;
-    font-weight: 700;
-    cursor: pointer;
-    font-size: 1.1rem;
-    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    white-space: nowrap;
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    overflow: hidden;
-}
-
-.ai-container .btn-icon {
-    display: none;
-}
-
-/* Interaction Logic: 
-   When Input is Focused (Typing) -> Button shrinks to Icon
-*/
-
-/* State: Typing (Input Focus) -> Shrink Button */
-.ai-container:focus-within button {
-    padding: 0 1rem;
-    max-width: 50px;
-    /* Shrink to icon size */
-}
-
-.ai-container:focus-within button .btn-text {
-    display: none;
-}
-
-.ai-container:focus-within button .btn-icon {
-    display: inline-block;
-}
-
-/* State: Hovering Button (Even while typing) -> Expand Button */
-.ai-container button:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 8px rgba(0, 0, 0, 0.15);
-    padding: 0 1.5rem;
-    max-width: 200px;
-    /* Expand back */
-}
-
-.ai-container button:hover .btn-text {
-    display: inline-block;
-}
-
-.ai-container button:hover .btn-icon {
-    display: none;
-}
-
-#ai-loading {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    background: rgba(255, 255, 255, 0.2);
-    padding: 0 1.5rem;
-    border-radius: 0.75rem;
-}
-
-@keyframes spin {
-    from {
-        transform: rotate(0deg);
-    }
-
-    to {
-        transform: rotate(360deg);
-    }
-}
 
 /* =========================================
    Toast Notification System
@@ -2196,4 +2081,387 @@ button:active {
         height: 36px;
         font-size: 1.2rem;
     }
+}
+
+/* =========================================
+   Transaction Description
+   ========================================= */
+.transaction-item .tx-description {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    font-style: italic;
+    margin-top: 0.1rem;
+}
+
+/* =========================================
+   Smart Filter Panel
+   ========================================= */
+.filter-panel {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 1rem;
+    padding: 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.85rem;
+}
+
+.filter-chip {
+    width: auto;
+    background: white;
+    color: var(--text-secondary);
+    border: 1px solid #e5e7eb;
+    border-radius: 999px;
+    padding: 0.35rem 0.85rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: none;
+    transition: all 0.2s ease;
+}
+
+.filter-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    transform: translateY(-1px);
+}
+
+.filter-chip.active {
+    background: linear-gradient(135deg, #6366f1 0%, #a855f7 100%);
+    border-color: transparent;
+    color: white;
+    box-shadow: 0 4px 10px rgba(99, 102, 241, 0.25);
+}
+
+.filter-chip.chip-smart {
+    border-color: #fbbf24;
+    color: #b45309;
+}
+
+.filter-chip.chip-smart:hover,
+.filter-chip.chip-smart.active {
+    background: linear-gradient(135deg, #f59e0b 0%, #ef4444 100%);
+    border-color: transparent;
+    color: white;
+}
+
+.filter-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 0.6rem;
+}
+
+.filter-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.filter-field-wide {
+    grid-column: span 2;
+}
+
+.filter-field label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+}
+
+.filter-field input,
+.filter-field select {
+    width: 100%;
+    padding: 0.5rem 0.65rem;
+    border-radius: 0.6rem;
+    border: 1px solid #e5e7eb;
+    background: white;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.filter-field input:focus,
+.filter-field select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12);
+}
+
+.filter-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 0.85rem;
+    flex-wrap: wrap;
+}
+
+.filter-apply {
+    width: auto;
+    background: linear-gradient(135deg, #6366f1 0%, #a855f7 100%);
+    color: white;
+    border: none;
+    border-radius: 0.7rem;
+    padding: 0.55rem 1.2rem;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.25);
+}
+
+.filter-reset {
+    width: auto;
+    background: white;
+    color: #475569;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.7rem;
+    padding: 0.55rem 1.1rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.filter-reset:hover {
+    border-color: #cbd5e1;
+    background: #f1f5f9;
+}
+
+.filter-hint {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+.filter-summary {
+    margin-top: 0.85rem;
+}
+
+.filter-summary:empty {
+    display: none;
+}
+
+.fs-range {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--primary);
+    margin-bottom: 0.4rem;
+}
+
+.fs-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.fs-item {
+    background: white;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.6rem;
+    padding: 0.3rem 0.6rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+.fs-item b {
+    color: var(--text-primary);
+}
+
+.fs-item.fs-expense b {
+    color: var(--expense);
+}
+
+.fs-item.fs-income b {
+    color: var(--income);
+}
+
+.fs-note {
+    margin-top: 0.4rem;
+    font-size: 0.72rem;
+    color: #94a3b8;
+}
+
+/* =========================================
+   Monthly Spending Ranking
+   ========================================= */
+.insight-section {
+    background: white;
+    padding: 1.5rem;
+    border-radius: 1.25rem;
+    margin-bottom: 1.5rem;
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 10px 20px rgba(0, 0, 0, 0.04);
+}
+
+.insight-section h3 {
+    color: var(--text-primary);
+}
+
+.insight-summary {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.08) 0%, rgba(168, 85, 247, 0.08) 100%);
+    border: 1px solid rgba(99, 102, 241, 0.18);
+    border-radius: 0.85rem;
+    padding: 0.9rem 1rem;
+    margin-bottom: 1rem;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+}
+
+.insight-summary .is-main {
+    font-size: 1rem;
+    margin-bottom: 0.3rem;
+}
+
+.insight-summary .is-sub {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+
+.insight-ranking {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.rank-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 130px 1fr auto auto;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.45rem 0.7rem;
+    background: #f8fafc;
+    border: 1px solid #eef2f7;
+    border-radius: 0.7rem;
+    cursor: pointer;
+    text-align: left;
+    transition: all 0.2s ease;
+}
+
+.rank-row:hover {
+    background: white;
+    border-color: var(--accent);
+    transform: translateX(2px);
+}
+
+.rank-row.rank-top {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.12) 0%, rgba(239, 68, 68, 0.12) 100%);
+    border-color: rgba(245, 158, 11, 0.35);
+}
+
+.rank-month {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+}
+
+.rank-bar-wrap {
+    display: block;
+    width: 100%;
+    height: 10px;
+    background: #e5e7eb;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.rank-bar {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1 0%, #a855f7 100%);
+}
+
+.rank-row.rank-top .rank-bar {
+    background: linear-gradient(90deg, #f59e0b 0%, #ef4444 100%);
+}
+
+.rank-amount {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--expense);
+    white-space: nowrap;
+}
+
+.rank-meta {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.insight-hint {
+    margin-top: 0.75rem;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+@media (max-width: 700px) {
+    .rank-row {
+        grid-template-columns: 1fr auto;
+        row-gap: 0.3rem;
+    }
+
+    .rank-bar-wrap {
+        grid-column: span 2;
+    }
+
+    .rank-meta {
+        grid-column: span 2;
+    }
+
+    .filter-field-wide {
+        grid-column: span 1;
+    }
+}
+
+/* Smart amount calculator ("76+133") + auto category suggestion */
+.amount-preview,
+.category-suggestion {
+    display: block;
+    margin-top: 0.35rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--primary);
+    animation: fadeIn 0.2s ease;
+}
+
+.amount-preview:empty,
+.category-suggestion:empty {
+    display: none;
+}
+
+/* Clickable top-3 category suggestion chips */
+.category-suggestion-lead {
+    margin-right: 0.35rem;
+}
+
+.category-suggestion-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin: 0.2rem 0.3rem 0 0;
+    padding: 0.15rem 0.55rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--primary);
+    background: rgba(79, 70, 229, 0.08);
+    border: 1px solid rgba(79, 70, 229, 0.35);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.category-suggestion-chip:hover,
+.category-suggestion-chip:focus-visible {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+
+.category-suggestion-chip.is-best {
+    background: rgba(79, 70, 229, 0.16);
+    border-color: var(--primary);
 }

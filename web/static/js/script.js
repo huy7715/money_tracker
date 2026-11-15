@@ -55,16 +55,31 @@ function formatRelativeDate(dateStr) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    const runWhenIdle = (fn, timeout = 800) => {
+        if ('requestIdleCallback' in window) {
+            window.requestIdleCallback(fn, { timeout });
+        } else {
+            window.setTimeout(fn, timeout);
+        }
+    };
+    let diaryDirty = false;
+    let activeDiaryLoadToken = 0;
+    const isDiaryEditing = () => {
+        return document.activeElement === EL.diaryContent ||
+            document.activeElement === EL.diaryTitle ||
+            (EL.diaryContent && EL.diaryContent.contains(document.activeElement));
+    };
+
     // --- Socket.IO Real-time Sync ---
     const socket = io();
     socket.on('data_updated', (data) => {
         console.log('Real-time update received:', data);
         if (data.type === 'diary') {
             const currentDiaryDate = EL.diaryDate ? EL.diaryDate.value : null;
-            if (data.date === currentDiaryDate) {
+            if (data.date === currentDiaryDate && !diaryDirty && !isDiaryEditing()) {
                 loadDiary(data.date);
             }
-            loadDiaryHistory();
+            runWhenIdle(loadDiaryHistory, 500);
         } else if (data.type === 'goal') {
             const year = EL.goalYearSelector ? parseInt(EL.goalYearSelector.value) : new Date().getFullYear();
             fetchGoals(year);
@@ -80,13 +95,12 @@ document.addEventListener('DOMContentLoaded', () => {
         balanceAmount: document.getElementById('balance-amount'),
         monthSelector: document.getElementById('month-selector'),
         transactionList: document.getElementById('transaction-list'),
-        aiBtn: document.getElementById('ai-btn'),
-        aiInput: document.getElementById('ai-input'),
-        aiLoading: document.getElementById('ai-loading'),
         amount: document.getElementById('amount'),
         category: document.getElementById('category'),
         type: document.getElementById('type'),
         description: document.getElementById('description'),
+        amountPreview: document.getElementById('amount-preview'),
+        categorySuggestion: document.getElementById('category-suggestion'),
         assetSelect: document.getElementById('transaction-asset'),
         budgetCategory: document.getElementById('budget-category'),
         budgetLimit: document.getElementById('budget-limit'),
@@ -98,8 +112,6 @@ document.addEventListener('DOMContentLoaded', () => {
         saveDiaryBtn: document.getElementById('save-diary-btn'),
         diaryHistoryList: document.getElementById('diary-history-list'),
         noteSearch: document.getElementById('note-search'),
-        aiModelBadge: document.getElementById('ai-model-badge'),
-        modelSelector: document.getElementById('model-selector'),
         bgBtn: document.getElementById('bg-btn'),
         resetBgBtn: document.getElementById('reset-bg-btn'),
         bgInput: document.getElementById('bg-input'),
@@ -120,15 +132,25 @@ document.addEventListener('DOMContentLoaded', () => {
         txCountStat: document.getElementById('tx-count-stat'),
         totalIncomeStat: document.getElementById('total-income-stat'),
         totalExpenseStat: document.getElementById('total-expense-stat'),
-        bulkModal: document.getElementById('bulk-modal'),
-        bulkInputStep: document.getElementById('bulk-input-step'),
-        bulkReviewStep: document.getElementById('bulk-review-step'),
-        bulkLoading: document.getElementById('bulk-loading'),
-        bulkTableBody: document.getElementById('bulk-review-table-body'),
-        bulkCountBadge: document.getElementById('bulk-count-badge'),
-        bulkTextInput: document.getElementById('bulk-text-input'),
-        bulkExtractBtn: document.getElementById('bulk-extract-btn'),
-        bulkConfirmBtn: document.getElementById('bulk-confirm-btn'),
+        exportLink: document.getElementById('export-link'),
+        // Smart filter elements
+        filterChips: document.getElementById('filter-chips'),
+        filterFrom: document.getElementById('filter-from'),
+        filterTo: document.getElementById('filter-to'),
+        filterType: document.getElementById('filter-type'),
+        filterCategory: document.getElementById('filter-category'),
+        filterMin: document.getElementById('filter-min'),
+        filterMax: document.getElementById('filter-max'),
+        filterKeyword: document.getElementById('filter-keyword'),
+        filterSort: document.getElementById('filter-sort'),
+        filterApplyBtn: document.getElementById('filter-apply-btn'),
+        filterResetBtn: document.getElementById('filter-reset-btn'),
+        filterSummary: document.getElementById('filter-summary'),
+        filterAutoHint: document.getElementById('filter-auto-hint'),
+        // Monthly spending ranking
+        insightRange: document.getElementById('insight-range'),
+        insightSummary: document.getElementById('insight-summary'),
+        insightRanking: document.getElementById('insight-ranking'),
         // Goals elements
         goalsTrack: document.getElementById('goals-track'),
         goalsEmpty: document.getElementById('goals-empty'),
@@ -252,6 +274,105 @@ document.addEventListener('DOMContentLoaded', () => {
         return isNaN(val) ? 0 : val * multiplier;
     }
 
+    // Matches a trailing shorthand multiplier (k = nghìn, m/tr = triệu, tỷ = tỷ)
+    const AMOUNT_SUFFIX_REGEX = /(tỷ|triệu|ngàn|nghìn|tr|k|m)$/;
+    const AMOUNT_OPERATOR_REGEX = /[+\-*/]/;
+    const AMOUNT_TOKEN_REGEX = /(\d[\d.,]*(?:tỷ|triệu|ngàn|nghìn|tr|k|m)?)|([+\-*/])/g;
+
+    // Helper: Parse a single amount term, keeping the "plain number = nghìn" rule
+    function parseAmountTerm(token) {
+        if (!token) return 0;
+        const hasSuffix = AMOUNT_SUFFIX_REGEX.test(token);
+        const hasSeparator = token.includes('.') || token.includes(',');
+        const value = parseVND(token);
+        if (hasSuffix || hasSeparator) return value;
+        return value < 10000 ? value * 1000 : value;
+    }
+
+    // Helper: Evaluate an amount expression such as "76+133", "1,5tr + 200k" or "100*3"
+    function evaluateAmountExpression(raw) {
+        if (raw === null || raw === undefined) return 0;
+
+        let expr = raw.toString().toLowerCase().trim().replace(WHITESPACE_REGEX, '');
+        if (!expr) return 0;
+
+        // Accept "x"/"×"/"÷" as friendly aliases for * and /
+        expr = expr.replace(/[x×]/g, '*').replace(/[÷]/g, '/');
+
+        // No operators -> behave exactly like the previous single-value parser
+        if (!AMOUNT_OPERATOR_REGEX.test(expr)) {
+            return parseAmountTerm(expr);
+        }
+
+        const rawTokens = expr.match(AMOUNT_TOKEN_REGEX);
+        if (!rawTokens || rawTokens.join('') !== expr) {
+            // Malformed expression: fall back to the single-value parser
+            return parseAmountTerm(expr);
+        }
+
+        // Build a token list. A plain number that follows * or / is a raw factor
+        // ("200k*3" -> 200000 * 3) instead of yet another "nghìn" amount.
+        const tokens = [];
+        let previousWasFactorOp = false;
+        for (const rawToken of rawTokens) {
+            if (rawToken.length === 1 && AMOUNT_OPERATOR_REGEX.test(rawToken)) {
+                tokens.push({ type: 'op', value: rawToken });
+                previousWasFactorOp = (rawToken === '*' || rawToken === '/');
+            } else {
+                tokens.push({
+                    type: 'num',
+                    value: previousWasFactorOp ? parseVND(rawToken) : parseAmountTerm(rawToken)
+                });
+                previousWasFactorOp = false;
+            }
+        }
+
+        const values = [];
+        const operators = [];
+        const precedence = { '+': 1, '-': 1, '*': 2, '/': 2 };
+
+        const applyTop = () => {
+            if (values.length < 2 || operators.length === 0) return false;
+            const op = operators.pop();
+            const b = values.pop();
+            const a = values.pop();
+            if (op === '+') values.push(a + b);
+            else if (op === '-') values.push(a - b);
+            else if (op === '*') values.push(a * b);
+            else values.push(b === 0 ? 0 : a / b);
+            return true;
+        };
+
+        let expectValue = true;
+        for (const token of tokens) {
+            if (token.type === 'op') {
+                if (expectValue) {
+                    // Leading or doubled operator (e.g. "100-30", "100+-30")
+                    values.push(0);
+                    operators.push(token.value);
+                    expectValue = true;
+                    continue;
+                }
+                while (operators.length &&
+                    precedence[operators[operators.length - 1]] >= precedence[token.value]) {
+                    if (!applyTop()) break;
+                }
+                operators.push(token.value);
+                expectValue = true;
+            } else {
+                values.push(token.value);
+                expectValue = false;
+            }
+        }
+
+        while (operators.length) {
+            if (!applyTop()) break;
+        }
+
+        const total = values.length ? values[values.length - 1] : 0;
+        return isFinite(total) ? total : 0;
+    }
+
     // Helper: Format number with dots (VN locale)
     function formatVND(num) {
         if (!num && num !== 0) return '';
@@ -259,348 +380,188 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number(num).toLocaleString('vi-VN');
     }
 
-    // Helper: Clean and process amount for storage
+    // Helper: Clean and process amount for storage (supports "76+133" style sums)
     function getFullAmount(input) {
-        const raw = input.value.toLowerCase().trim().replace(WHITESPACE_REGEX, '');
-        if (!raw) return 0;
-
-        const hasSuffix = raw.endsWith('k') || raw.endsWith('m') || raw.endsWith('tr') ||
-            raw.endsWith('triệu') || raw.endsWith('ngàn') ||
-            raw.endsWith('nghìn') || raw.endsWith('tỷ');
-
-        // If it already has dots or commas or a suffix, parseVND handles or preserves it
-        if (raw.includes('.') || raw.includes(',') || hasSuffix) {
-            return parseVND(raw);
-        }
-
-        const val = parseVND(raw);
-        // If it's a plain number < 10000, assume it's "thousands" (e.g. 50 -> 50.000, 5000 -> 5.000.000 NO, 5000 is 5000)
-        // Usually, users don't enter 5,000,000 as 5000. They enter 5000 for 5,000,000? 
-        // Actually, in the old logic: "50 -> 50.000". "500 -> 500.000". "5000 -> 5.000.000".
-        // Let's stick to: if it's < 10000 and no dots, multiply by 1000.
-        if (val < 10000) {
-            return val * 1000;
-        }
-        return val;
+        if (!input) return 0;
+        return evaluateAmountExpression(input.value);
     }
 
-    // Smart Input Logic: Format on Blur, Revert on Focus
-    function setupSmartInput(input) {
+    // Smart Input Logic: calculate sums, format on blur, revert on focus
+    function setupSmartInput(input, previewEl = null) {
         if (!input) return;
 
         input.addEventListener('focus', function () {
-            // Revert to editable format without dots
-            const val = parseVND(this.value);
-            if (val !== 0) {
-                this.value = val.toString();
+            // Revert to an editable value without thousand separators
+            const val = evaluateAmountExpression(this.value);
+            this.value = val !== 0 ? val.toString() : '';
+            if (previewEl) previewEl.textContent = '';
+        });
+
+        input.addEventListener('input', function () {
+            // Live total for expressions like "76+133+45"
+            if (!previewEl) return;
+            const raw = this.value.trim();
+            if (AMOUNT_OPERATOR_REGEX.test(raw)) {
+                const total = evaluateAmountExpression(raw);
+                previewEl.textContent = total > 0 ? `= ${formatVND(total)} ₫` : '';
             } else {
-                this.value = '';
+                previewEl.textContent = '';
             }
         });
 
         input.addEventListener('blur', function () {
-            const val = getFullAmount(this);
+            const val = evaluateAmountExpression(this.value);
             if (val > 0) {
                 this.value = formatVND(val);
             }
+            if (previewEl) previewEl.textContent = '';
         });
     }
 
-    setupSmartInput(EL.amount);
+    setupSmartInput(EL.amount, EL.amountPreview);
     setupSmartInput(EL.editAmount);
     setupSmartInput(EL.budgetLimit);
 
-    // Fetch AI Model Info
-    async function fetchAIInfo() {
-        if (!EL.aiModelBadge) return;
+    // --- Smart category suggestion (learned from past transactions) ---
+    let categoryManuallyChosen = false;
+    let lastCategorySuggestion = null;
+
+    const clearCategorySuggestion = () => {
+        lastCategorySuggestion = null;
+        if (EL.categorySuggestion) EL.categorySuggestion.innerHTML = '';
+    };
+
+    const categoryLabel = (value) => {
+        const option = EL.category ? EL.category.querySelector(`option[value="${value}"]`) : null;
+        return option ? option.textContent.trim() : value;
+    };
+
+    // Only offer categories that actually exist in the "Danh mục" dropdown,
+    // otherwise assigning the value silently fails and nothing is auto-filled.
+    const availableCategories = () => {
+        if (!EL.category) return [];
+        return Array.from(EL.category.options)
+            .map((option) => option.value)
+            .filter((value) => value);
+    };
+
+    // Tell the backend which suggestion the user accepted/rejected so it can learn
+    const sendCategoryFeedback = (description, category, accepted) => {
+        if (!description || !category) return;
+        fetch('/api/category-feedback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ description, category, accepted })
+        }).catch((error) => console.error('Category feedback failed:', error));
+    };
+
+    if (EL.category) {
+        EL.category.addEventListener('change', () => {
+            // The user picked a category themselves -> learn from it, stop overriding
+            if (lastCategorySuggestion) {
+                const picked = EL.category.value;
+                const offered = lastCategorySuggestion.categories.map((item) => item.category);
+                if (picked) {
+                    sendCategoryFeedback(
+                        lastCategorySuggestion.description,
+                        picked,
+                        offered.includes(picked)
+                    );
+                }
+            }
+            categoryManuallyChosen = true;
+            clearCategorySuggestion();
+        });
+    }
+
+    const renderCategorySuggestions = (description, suggestions) => {
+        if (!EL.categorySuggestion || !suggestions.length) {
+            clearCategorySuggestion();
+            return;
+        }
+
+        lastCategorySuggestion = { description, categories: suggestions };
+        EL.categorySuggestion.innerHTML = '';
+
+        const lead = document.createElement('span');
+        lead.className = 'category-suggestion-lead';
+        lead.textContent = '✨ Gợi ý:';
+        EL.categorySuggestion.appendChild(lead);
+
+        suggestions.slice(0, 3).forEach((item, index) => {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'category-suggestion-chip' + (index === 0 ? ' is-best' : '');
+
+            const rawScore = item.similarity != null ? item.similarity : item.confidence;
+            const pct = Math.round((rawScore || 0) * 100);
+            chip.textContent = pct > 0
+                ? `${categoryLabel(item.category)} ${pct}%`
+                : categoryLabel(item.category);
+            chip.title = item.matched_description
+                ? `Khớp với: ${item.matched_description}`
+                : 'Chọn danh mục này';
+
+            chip.addEventListener('click', () => {
+                if (!EL.category) return;
+                EL.category.value = item.category;
+                sendCategoryFeedback(description, item.category, true);
+                categoryManuallyChosen = true;
+                lastCategorySuggestion = null;
+                EL.categorySuggestion.textContent =
+                    `✅ Đã chọn "${categoryLabel(item.category)}" — hệ thống sẽ ghi nhớ lựa chọn này`;
+            });
+
+            EL.categorySuggestion.appendChild(chip);
+        });
+    };
+
+    const requestCategorySuggestion = debounce(async () => {
+        if (!EL.description || !EL.category || categoryManuallyChosen) return;
+        const text = EL.description.value.trim();
+        if (text.length < 2) {
+            clearCategorySuggestion();
+            return;
+        }
+
         try {
-            const response = await fetch('/api/ai-info');
+            const params = new URLSearchParams({ q: text, type: EL.type ? EL.type.value : '' });
+            const response = await fetch(`/api/suggest-category?${params.toString()}`);
             const data = await response.json();
-            if (data.provider && data.model) {
-                EL.aiModelBadge.textContent = `${data.provider} (${data.model})`;
-                if (EL.modelSelector) EL.modelSelector.value = data.provider.toLowerCase();
-            } else {
-                EL.aiModelBadge.textContent = 'AI Sẵn sàng';
+            if (!data || !data.success) return;
+
+            // New API returns `categories` (top 3); keep the old single-field shape working
+            const suggestions = Array.isArray(data.categories) && data.categories.length
+                ? data.categories
+                : (data.best_category || data.category
+                    ? [{
+                        category: data.best_category || data.category,
+                        confidence: data.confidence,
+                        similarity: data.similarity,
+                        matched_description: data.matched_description
+                    }]
+                    : []);
+
+            const usable = suggestions.filter((item) => availableCategories().includes(item.category));
+            if (!usable.length) {
+                clearCategorySuggestion();
+                return;
             }
+
+            // Auto-fill only when we are reasonably sure; otherwise just show the options
+            if (data.confident) {
+                EL.category.value = usable[0].category;
+            }
+            renderCategorySuggestions(text, usable);
         } catch (error) {
-            console.error('Error fetching AI info:', error);
-            EL.aiModelBadge.textContent = 'AI Ngoại tuyến';
+            console.error('Category suggestion failed:', error);
         }
-    }
-    fetchAIInfo();
+    }, 350);
 
-    // Model Selector Change Logic
-    EL.modelSelector?.addEventListener('change', async (e) => {
-        const provider = e.target.value;
-        if (EL.aiModelBadge) EL.aiModelBadge.textContent = 'Đang chuyển đổi...';
-
-        try {
-            const response = await fetch('/api/switch-model', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ provider })
-            });
-            const result = await response.json();
-            if (result.success) {
-                fetchAIInfo();
-            } else {
-                alert('Chuyển đổi thất bại: ' + result.error);
-                fetchAIInfo();
-            }
-        } catch (error) {
-            console.error('Error switching model:', error);
-            alert('Không thể chuyển đổi mô hình');
-            fetchAIInfo();
-        }
-    });
-
-    // AI Assistant Logic
-    const aiBtn = document.getElementById('ai-btn');
-    const aiInput = document.getElementById('ai-input');
-    const aiLoading = document.getElementById('ai-loading');
-
-    EL.aiBtn.addEventListener('click', async () => {
-        const text = EL.aiInput.value.trim();
-        if (!text) return;
-
-        EL.aiBtn.style.display = 'none';
-        EL.aiLoading.style.display = 'flex';
-
-        try {
-            const response = await fetch('/api/magic-assistant', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text })
-            });
-            const result = await response.json();
-
-            if (result.error) {
-                alert('Lỗi AI: ' + result.error);
-            } else if (result.intent === 'budget') {
-                // Populate Budget Form
-                if (result.category && EL.budgetCategory) {
-                    let match = Array.from(EL.budgetCategory.options).find(opt => opt.value && opt.value.toLowerCase() === result.category.toLowerCase());
-                    if (match) {
-                        EL.budgetCategory.value = match.value;
-                    } else {
-                        // Attempt partial match or default to Other
-                        match = Array.from(EL.budgetCategory.options).find(opt => opt.value && result.category.toLowerCase().includes(opt.value.toLowerCase()));
-                        EL.budgetCategory.value = match ? match.value : 'Other';
-                    }
-                }
-
-                if (result.monthly_limit) {
-                    EL.budgetLimit.value = formatVND(result.monthly_limit);
-                    EL.budgetLimit.dataset.adjustment = result.adjustment || '';
-                    if (result.adjustment) {
-                        const adjText = result.adjustment === 'increase' ? ' (Tăng thêm)' : ' (Giảm bớt)';
-                        // Show visual feedback for adjustment
-                        const label = EL.budgetLimit.parentElement.querySelector('label');
-                        if (label) label.textContent = 'Monthly Limit' + adjText;
-                    } else {
-                        const label = EL.budgetLimit.parentElement.querySelector('label');
-                        if (label) label.textContent = 'Monthly Limit';
-                    }
-                    EL.budgetLimit.style.backgroundColor = '#dcfce7'; // Light green flash
-                    setTimeout(() => EL.budgetLimit.style.backgroundColor = '', 500);
-                }
-
-                EL.aiInput.value = '';
-
-                // Scroll to budget manager safely
-                const budgetSection = document.querySelector('.budget-manager');
-                if (budgetSection) {
-                    budgetSection.scrollIntoView({ behavior: 'smooth' });
-                }
-
-                // Visual feedback safely
-                if (EL.budgetLimit) EL.budgetLimit.focus();
-
-            } else {
-                // Populate Transaction Form
-                if (result.amount) {
-                    const amountInput = document.getElementById('amount');
-                    if (amountInput) {
-                        amountInput.value = formatVND(result.amount);
-                        amountInput.style.backgroundColor = '#e0e7ff';
-                        setTimeout(() => amountInput.style.backgroundColor = '', 500);
-                    }
-                }
-
-                if (result.category) {
-                    const catSelect = document.getElementById('category');
-                    if (catSelect) {
-                        let match = Array.from(catSelect.options).find(opt => opt.value && opt.value.toLowerCase() === result.category.toLowerCase());
-                        if (match) {
-                            catSelect.value = match.value;
-                        } else {
-                            match = Array.from(catSelect.options).find(opt => opt.value && result.category.toLowerCase().includes(opt.value.toLowerCase()));
-                            catSelect.value = match ? match.value : 'Other';
-                        }
-                    }
-                }
-
-                if (result.type) {
-                    const typeSelect = document.getElementById('type');
-                    if (typeSelect) typeSelect.value = result.type.toLowerCase();
-                }
-
-                if (result.description) {
-                    if (EL.description) EL.description.value = result.description;
-                }
-
-                // Auto-select Payment Source based on AI
-                if (result.payment_source && EL.assetSelect) {
-                    for (let i = 0; i < EL.assetSelect.options.length; i++) {
-                        const opt = EL.assetSelect.options[i];
-                        if (opt.text.toLowerCase().includes(result.payment_source.toLowerCase())) {
-                            EL.assetSelect.selectedIndex = i;
-                            break;
-                        }
-                    }
-                }
-
-                // Clear AI input
-                EL.aiInput.value = '';
-
-                // Scroll to form safely
-                if (EL.form) {
-                    EL.form.scrollIntoView({ behavior: 'smooth' });
-                }
-            }
-        } catch (error) {
-            console.error('AI Assistant Error:', error);
-            showToast('Lỗi AI: ' + error.message, 'error');
-        } finally {
-            aiBtn.style.display = 'block';
-            aiLoading.style.display = 'none';
-        }
-    });
-
-    // Allow Enter key in AI input
-    EL.aiInput.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') EL.aiBtn.click();
-    });
-
-    // ========== VOICE INPUT FEATURE ==========
-    const voiceBtn = document.getElementById('voice-btn');
-    const voiceIcon = document.getElementById('voice-icon');
-    const voiceStatus = document.getElementById('voice-status');
-    const voiceStatusText = document.getElementById('voice-status-text');
-
-    let recognition = null;
-    let isListening = false;
-
-    // Check for Web Speech API support
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-    if (SpeechRecognition && voiceBtn) {
-        recognition = new SpeechRecognition();
-        recognition.lang = 'vi-VN'; // Vietnamese
-        recognition.interimResults = true;
-        recognition.continuous = false;
-
-        recognition.onstart = () => {
-            isListening = true;
-            voiceIcon.textContent = '🔴';
-            voiceBtn.style.background = 'rgba(239, 68, 68, 0.5)';
-            voiceBtn.style.animation = 'pulse 1s infinite';
-            if (voiceStatus) {
-                voiceStatus.style.display = 'block';
-                voiceStatusText.textContent = '🎤 Đang lắng nghe...';
-            }
-        };
-
-        recognition.onresult = (event) => {
-            let interimTranscript = '';
-            let finalTranscript = '';
-
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-                const transcript = event.results[i][0].transcript;
-                if (event.results[i].isFinal) {
-                    finalTranscript += transcript;
-                } else {
-                    interimTranscript += transcript;
-                }
-            }
-
-            // Show interim results
-            if (voiceStatusText) {
-                if (interimTranscript) {
-                    voiceStatusText.textContent = `🎧 "${interimTranscript}"`;
-                }
-            }
-
-            // When we have final result
-            if (finalTranscript) {
-                EL.aiInput.value = finalTranscript;
-                if (voiceStatusText) {
-                    voiceStatusText.textContent = `✅ Đã nghe: "${finalTranscript}"`;
-                }
-                // Auto-submit after a short delay
-                setTimeout(() => {
-                    EL.aiBtn.click();
-                    if (voiceStatus) voiceStatus.style.display = 'none';
-                }, 500);
-            }
-        };
-
-        recognition.onerror = (event) => {
-            console.error('Speech recognition error:', event.error);
-            isListening = false;
-            voiceIcon.textContent = '🎤';
-            voiceBtn.style.background = 'rgba(255,255,255,0.2)';
-            voiceBtn.style.animation = '';
-            if (voiceStatusText) {
-                let errorMsg = '❌ Lỗi nhận diện';
-                if (event.error === 'no-speech') errorMsg = '❌ Không nghe thấy gì';
-                else if (event.error === 'audio-capture') errorMsg = '❌ Không tìm thấy microphone';
-                else if (event.error === 'not-allowed') errorMsg = '❌ Vui lòng cho phép sử dụng microphone';
-                voiceStatusText.textContent = errorMsg;
-            }
-            setTimeout(() => {
-                if (voiceStatus) voiceStatus.style.display = 'none';
-            }, 3000);
-        };
-
-        recognition.onend = () => {
-            isListening = false;
-            voiceIcon.textContent = '🎤';
-            voiceBtn.style.background = 'rgba(255,255,255,0.2)';
-            voiceBtn.style.animation = '';
-        };
-
-        voiceBtn.addEventListener('click', () => {
-            if (isListening) {
-                recognition.stop();
-            } else {
-                try {
-                    recognition.start();
-                } catch (e) {
-                    console.error('Recognition error:', e);
-                }
-            }
-        });
-    } else if (voiceBtn) {
-        // Fallback: Browser doesn't support Web Speech API
-        voiceBtn.addEventListener('click', () => {
-            alert('Trình duyệt của bạn không hỗ trợ nhận diện giọng nói. Vui lòng sử dụng Chrome hoặc Edge.');
-        });
+    if (EL.description) {
+        EL.description.addEventListener('input', requestCategorySuggestion);
     }
 
-    // Add pulse animation if not exists
-    if (!document.getElementById('voice-pulse-style')) {
-        const style = document.createElement('style');
-        style.id = 'voice-pulse-style';
-        style.textContent = `
-            @keyframes pulse {
-                0% { transform: scale(1); }
-                50% { transform: scale(1.1); }
-                100% { transform: scale(1); }
-            }
-        `;
-        document.head.appendChild(style);
-    }
 
     // Add Transaction
     EL.form.addEventListener('submit', async (e) => {
@@ -631,6 +592,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (response.ok) {
                 EL.form.reset();
+                categoryManuallyChosen = false;
+                clearCategorySuggestion();
                 showToast('Đã thêm giao dịch thành công!', 'success');
                 const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
                 fetchData(selectedMonth);
@@ -653,26 +616,37 @@ document.addEventListener('DOMContentLoaded', () => {
         const today = new Date().toISOString().split('T')[0];
         EL.diaryDate.value = today;
         loadDiary(today);
-        loadDiaryHistory();
+        runWhenIdle(loadDiaryHistory, 900);
 
         EL.diaryDate.addEventListener('change', (e) => {
+            diaryDirty = false;
             loadDiary(e.target.value);
         });
     }
 
     async function loadDiary(date) {
         if (!EL.diaryContent) return;
-        EL.diaryContent.innerHTML = "";
-        if (EL.diaryTitle) EL.diaryTitle.value = "";
+        const loadToken = ++activeDiaryLoadToken;
 
         try {
             const response = await fetch(`/api/diary?date=${date}`);
             const data = await response.json();
-            EL.diaryContent.innerHTML = data.content || "";
-            if (EL.diaryTitle) EL.diaryTitle.value = data.title || "";
+            if (loadToken !== activeDiaryLoadToken || (EL.diaryDate && EL.diaryDate.value !== date)) return;
+
+            const nextContent = data.content || "";
+            const nextTitle = data.title || "";
+            if (EL.diaryContent.innerHTML !== nextContent) {
+                EL.diaryContent.innerHTML = nextContent;
+            }
+            if (EL.diaryTitle && EL.diaryTitle.value !== nextTitle) {
+                EL.diaryTitle.value = nextTitle;
+            }
+            diaryDirty = false;
         } catch (error) {
             console.error('Error loading diary:', error);
-            EL.diaryContent.innerHTML = "Không thể tải nội dung.";
+            if (loadToken === activeDiaryLoadToken) {
+                EL.diaryContent.innerHTML = "Không thể tải nội dung.";
+            }
         }
     }
 
@@ -784,6 +758,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const date = EL.diaryDate.value;
         const content = EL.diaryContent.innerHTML;
         const title = EL.diaryTitle ? EL.diaryTitle.value : "";
+        const savedSnapshot = `${date}\n${title}\n${content}`;
         if (!date) return;
 
         if (EL.saveDiaryBtn) {
@@ -799,7 +774,11 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             if (response.ok) {
                 if (EL.saveDiaryBtn) EL.saveDiaryBtn.textContent = isAuto ? "Đã tự lưu! ✓" : "Đã lưu! ✓";
-                loadDiaryHistory();
+                const currentSnapshot = `${EL.diaryDate.value}\n${EL.diaryTitle ? EL.diaryTitle.value : ""}\n${EL.diaryContent.innerHTML}`;
+                if (currentSnapshot === savedSnapshot) {
+                    diaryDirty = false;
+                }
+                runWhenIdle(loadDiaryHistory, isAuto ? 700 : 100);
                 setTimeout(() => {
                     if (EL.saveDiaryBtn) {
                         EL.saveDiaryBtn.textContent = "Lưu ghi chú";
@@ -822,8 +801,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const debouncedAutoSave = debounce(() => saveDiary(true), 2000);
 
     EL.saveDiaryBtn?.addEventListener('click', () => saveDiary(false));
-    EL.diaryTitle?.addEventListener('input', debouncedAutoSave);
-    EL.diaryContent?.addEventListener('input', debouncedAutoSave);
+    EL.diaryTitle?.addEventListener('input', () => {
+        diaryDirty = true;
+        debouncedAutoSave();
+    });
+    EL.diaryContent?.addEventListener('input', () => {
+        diaryDirty = true;
+        debouncedAutoSave();
+    });
 
     // ========== SIDEBAR STATS ==========
     async function updateSidebarStats(transactions, monthOverride = null) {
@@ -851,6 +836,67 @@ document.addEventListener('DOMContentLoaded', () => {
 
         EL.monthSpentStat.textContent = `${totalSpent.toLocaleString('vi-VN')} ₫`;
         EL.txCountStat.textContent = monthTxs.length;
+    }
+
+    // ========== TRANSACTION LIST RENDERER ==========
+    function escapeHtml(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function renderTransactionList(transactions, emptyHint = 'Thêm giao dịch bằng form bên trên để bắt đầu!') {
+        if (!EL.transactionList) return;
+
+        const fragment = document.createDocumentFragment();
+        transactions.forEach(t => {
+            const description = t.description ? escapeHtml(t.description) : '';
+            const li = document.createElement('li');
+            li.className = `transaction-item ${t.type}`;
+            li.innerHTML = `
+                <div class="info">
+                    <span class="category">${escapeHtml(t.category)}</span>
+                    <span class="date">${formatRelativeDate(t.date)}</span>
+                    ${description ? `<span class="tx-description">${description}</span>` : ''}
+                </div>
+                <div class="right-section">
+                    <div class="amount">
+                        ${t.type === 'expense' ? '-' : '+'}${Number(t.amount || 0).toLocaleString('vi-VN')} ₫
+                    </div>
+                    <div class="actions">
+                        <button class="edit-btn"
+                            data-id="${t.id}"
+                            data-amount="${t.amount}"
+                            data-category="${escapeHtml(t.category)}"
+                            data-type="${t.type}"
+                            data-description="${description}"
+                            data-date="${t.date}">
+                            <i class="fas fa-edit"></i> Edit
+                        </button>
+                        <button class="delete-btn" data-id="${t.id}">
+                            <i class="fas fa-trash"></i> Delete
+                        </button>
+                    </div>
+                </div>
+            `;
+            fragment.appendChild(li);
+        });
+
+        EL.transactionList.innerHTML = '';
+        if (fragment.children.length === 0) {
+            EL.transactionList.innerHTML = `
+                <div class="empty-state">
+                    <div class="empty-state-icon">📋</div>
+                    <div class="empty-state-text">Không có giao dịch nào</div>
+                    <div class="empty-state-hint">${emptyHint}</div>
+                </div>
+            `;
+        } else {
+            EL.transactionList.appendChild(fragment);
+        }
     }
 
     // ========== MAIN DATA FETCHING ==========
@@ -897,119 +943,436 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 updateChart(chartData);
 
-                // Update Transaction List using DocumentFragment (js-batch-dom-updates)
-                if (EL.transactionList) {
-                    const fragment = document.createDocumentFragment();
-                    data.transactions.forEach(t => {
-                        const li = document.createElement('li');
-                        li.className = `transaction-item ${t.type}`;
-                        li.innerHTML = `
-                            <div class="info">
-                                <span class="category">${t.category}</span>
-                                <span class="date">${formatRelativeDate(t.date)}</span>
-                            </div>
-                            <div class="right-section">
-                                <div class="amount">
-                                    ${t.type === 'expense' ? '-' : '+'}${Number(t.amount || 0).toLocaleString('vi-VN')} ₫
-                                </div>
-                                <div class="actions">
-                                    <button class="edit-btn" 
-                                        data-id="${t.id}" 
-                                        data-amount="${t.amount}" 
-                                        data-category="${t.category}" 
-                                        data-type="${t.type}" 
-                                        data-description="${t.description || ''}" 
-                                        data-date="${t.date}">
-                                        <i class="fas fa-edit"></i> Edit
-                                    </button>
-                                    <button class="delete-btn" data-id="${t.id}">
-                                        <i class="fas fa-trash"></i> Delete
-                                    </button>
-                                </div>
-                            </div>
-                        `;
-                        fragment.appendChild(li);
-                    });
-                    EL.transactionList.innerHTML = '';
-                    if (fragment.children.length === 0) {
-                        EL.transactionList.innerHTML = `
-                            <div class="empty-state">
-                                <div class="empty-state-icon">📋</div>
-                                <div class="empty-state-text">Chưa có giao dịch nào</div>
-                                <div class="empty-state-hint">Dùng AI Assistant hoặc form để thêm giao dịch đầu tiên!</div>
-                            </div>
-                        `;
-                    } else {
-                        EL.transactionList.appendChild(fragment);
-                    }
+                // The visible list is driven by the smart filter module so the rows
+                // always match the active filters (see applyFilters below)
+                if (!filterState.active) {
+                    renderTransactionList(data.transactions);
+                } else {
+                    applyFilters();
                 }
             }
 
+
+            // The month list rides along with the payload, so booting needs no extra request
+            populateMonthOptions(data.available_months, EL.monthSelector ? EL.monthSelector.value : effectiveMonth);
+
+            // Keep the Excel export in sync with the visible month
+            if (EL.exportLink) {
+                EL.exportLink.href = `/export?month=${effectiveMonth}`;
+            }
             // Refresh budget status
             if (typeof fetchBudgetStatus === 'function') {
-                await fetchBudgetStatus(effectiveMonth);
+                fetchBudgetStatus(effectiveMonth);
             }
         } catch (error) {
             console.error('Error in fetchData:', error);
         }
     }
 
-    // Initial fetch to load data on page start
-    // We will call this AFTER populating the month selector to ensure consistency
-    // fetchData();
+    // ========== MONTH SELECTOR HELPERS ==========
+    let renderedMonthsKey = '';
 
-    // Populate Month Selector and handle change
-    if (EL.monthSelector) {
-        async function updateAvailableMonths() {
-            try {
-                const response = await fetch('/api/available-months');
-                const months = await response.json();
+    function populateMonthOptions(months, selected) {
+        if (!EL.monthSelector || !Array.isArray(months)) return;
 
-                // Always ensure current month is in the list
-                const currentMonth = new Date().toISOString().substring(0, 7);
-                if (!months.includes(currentMonth)) {
-                    months.unshift(currentMonth);
-                    // Sort again to maintain order
-                    months.sort().reverse();
-                }
+        const currentMonth = new Date().toISOString().substring(0, 7);
+        const list = months.slice();
+        if (!list.includes(currentMonth)) list.push(currentMonth);
+        if (selected && !list.includes(selected)) list.push(selected);
+        list.sort().reverse();
 
-                // Clear and repopulate
-                EL.monthSelector.innerHTML = '';
-                months.forEach(monthVal => {
-                    const [year, month] = monthVal.split('-');
-                    const date = new Date(year, month - 1, 1);
-                    const monthLabel = date.toLocaleDateString('vi-VN', { month: 'long', year: 'numeric' });
+        const key = list.join(',');
+        if (key === renderedMonthsKey) return;   // unchanged -> keep the current selection
+        renderedMonthsKey = key;
 
-                    const opt = document.createElement('option');
-                    opt.value = monthVal;
-                    opt.textContent = monthLabel;
-                    EL.monthSelector.appendChild(opt);
-                });
+        EL.monthSelector.innerHTML = '';
+        list.forEach(monthVal => {
+            const [year, month] = monthVal.split('-');
+            const option = document.createElement('option');
+            option.value = monthVal;
+            option.textContent = new Date(year, month - 1, 1)
+                .toLocaleDateString('vi-VN', { month: 'long', year: 'numeric' });
+            EL.monthSelector.appendChild(option);
+        });
 
-                // Set default value to saved month OR current month
-                const savedMonth = localStorage.getItem('selectedMonth');
-                if (savedMonth && months.includes(savedMonth)) {
-                    EL.monthSelector.value = savedMonth;
-                } else {
-                    EL.monthSelector.value = currentMonth;
-                    localStorage.setItem('selectedMonth', currentMonth);
-                }
+        if (selected && list.includes(selected)) {
+            EL.monthSelector.value = selected;
+        }
+    }
 
-                // Initial fetch for the settled month
-                fetchData(EL.monthSelector.value);
+    // ========== SMART FILTERS (transaction list) ==========
+    const filterState = {
+        period: 'custom',
+        active: true   // the visible list is always served by /api/transactions/filter
+    };
 
-            } catch (e) {
-                console.error('Error fetching months:', e);
-                // Fallback initial fetch if selector fails
-                fetchData();
+    const insightState = { months: 12 };
+    let spendingInsights = null;
+
+    const SORT_LABELS = {
+        date_desc: 'Mới nhất trước',
+        date_asc: 'Cũ nhất trước',
+        amount_desc: 'Số tiền lớn nhất',
+        amount_asc: 'Số tiền nhỏ nhất',
+        category_asc: 'Theo danh mục'
+    };
+
+    const pad2 = (value) => String(value).padStart(2, '0');
+
+    function monthKey(date) {
+        return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}`;
+    }
+
+    function formatMonthLabel(monthValue) {
+        if (!monthValue) return '';
+        const [year, month] = monthValue.split('-');
+        return `Tháng ${parseInt(month, 10)}/${year}`;
+    }
+
+    function resolvePeriod(period) {
+        const now = new Date();
+        const thisMonth = monthKey(now);
+        switch (period) {
+            case 'this_month':
+                return { from: thisMonth, to: thisMonth };
+            case 'last_month': {
+                const last = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+                const key = monthKey(last);
+                return { from: key, to: key };
             }
+            case 'last_3':
+                return { from: monthKey(new Date(now.getFullYear(), now.getMonth() - 2, 1)), to: thisMonth };
+            case 'last_6':
+                return { from: monthKey(new Date(now.getFullYear(), now.getMonth() - 5, 1)), to: thisMonth };
+            case 'this_year':
+                return { from: `${now.getFullYear()}-01`, to: `${now.getFullYear()}-12` };
+            default:
+                return { from: '', to: '' };   // 'all' + unknown -> no date bound
+        }
+    }
+
+    function buildFilterParams() {
+        const params = new URLSearchParams();
+        const period = filterState.period;
+
+        if (period === 'custom') {
+            if (EL.filterFrom && EL.filterFrom.value) params.set('from', EL.filterFrom.value);
+            if (EL.filterTo && EL.filterTo.value) params.set('to', EL.filterTo.value);
+        } else if (period !== 'all') {
+            const range = resolvePeriod(period);
+            if (range.from) params.set('from', range.from);
+            if (range.to) params.set('to', range.to);
         }
 
-        updateAvailableMonths();
+        const type = EL.filterType ? EL.filterType.value : '';
+        if (type) params.set('type', type);
+
+        const category = EL.filterCategory ? EL.filterCategory.value : '';
+        if (category) params.set('category', category);
+
+        const min = EL.filterMin ? parseVND(EL.filterMin.value) : 0;
+        if (min > 0) params.set('min', String(min));
+
+        const max = EL.filterMax ? parseVND(EL.filterMax.value) : 0;
+        if (max > 0) params.set('max', String(max));
+
+        const keyword = EL.filterKeyword ? EL.filterKeyword.value.trim() : '';
+        if (keyword) params.set('q', keyword);
+
+        params.set('sort', (EL.filterSort && EL.filterSort.value) || 'date_desc');
+        params.set('limit', '500');
+        return params;
+    }
+
+    function highlightActiveChip(period) {
+        if (!EL.filterChips) return;
+        EL.filterChips.querySelectorAll('.filter-chip').forEach(chip => {
+            chip.classList.toggle('active', chip.dataset.period === period);
+        });
+    }
+
+    function describeFilterParams(params) {
+        const from = params.get('from');
+        const to = params.get('to');
+        if (!from && !to) return 'Tất cả giao dịch';
+        if (from && to && from === to) return formatMonthLabel(from.substring(0, 7));
+        const fromLabel = from ? formatMonthLabel(from.substring(0, 7)) : 'Bắt đầu';
+        const toLabel = to ? formatMonthLabel(to.substring(0, 7)) : 'Hiện tại';
+        return `${fromLabel} → ${toLabel}`;
+    }
+
+    function updateExportLink(params, summary) {
+        if (!EL.exportLink) return;
+        const exportParams = new URLSearchParams(params);
+        exportParams.delete('limit');
+        EL.exportLink.href = `/export?${exportParams.toString()}`;
+        EL.exportLink.dataset.count = summary ? summary.tx_count : 0;
+        EL.exportLink.dataset.range = describeFilterParams(params);
+    }
+
+    async function applyFilters() {
+        if (!EL.transactionList) return;
+        const params = buildFilterParams();
+        try {
+            const response = await fetch(`/api/transactions/filter?${params.toString()}`);
+            const data = await response.json();
+            if (!data.success) throw new Error(data.error || 'Không lọc được dữ liệu');
+
+            const rows = data.transactions || [];
+            renderTransactionList(rows, 'Không có giao dịch nào khớp bộ lọc. Thử nới điều kiện lọc nhé!');
+            renderFilterSummary(data.summary, params, rows.length);
+            updateExportLink(params, data.summary);
+
+            if (EL.filterAutoHint) {
+                EL.filterAutoHint.textContent = `Tự động lọc · ${SORT_LABELS[params.get('sort')] || ''}`;
+            }
+        } catch (error) {
+            console.error('Filter error:', error);
+            showToast('Lỗi lọc giao dịch: ' + error.message, 'error');
+        }
+    }
+
+    function renderFilterSummary(summary, params, shownCount) {
+        if (!EL.filterSummary) return;
+        if (!summary) {
+            EL.filterSummary.innerHTML = '';
+            return;
+        }
+
+        const items = [
+            `<span class="fs-item"><b>${summary.tx_count}</b> giao dịch</span>`,
+            `<span class="fs-item fs-expense">Chi: <b>${formatVND(Math.round(summary.expense))} ₫</b></span>`,
+            `<span class="fs-item fs-income">Thu: <b>${formatVND(Math.round(summary.income))} ₫</b></span>`,
+            `<span class="fs-item">Chênh lệch: <b>${formatVND(Math.round(summary.net))} ₫</b></span>`
+        ];
+
+        if (summary.expense_count) {
+            items.push(`<span class="fs-item">TB mỗi khoản chi: <b>${formatVND(Math.round(summary.avg_expense))} ₫</b></span>`);
+        }
+        if (summary.top_category) {
+            items.push(`<span class="fs-item">Tốn nhất: <b>${escapeHtml(summary.top_category.category)}</b> (${formatVND(Math.round(summary.top_category.total))} ₫)</span>`);
+        }
+        if (summary.biggest_expense) {
+            items.push(`<span class="fs-item">Khoản chi lớn nhất: <b>${formatVND(Math.round(summary.biggest_expense.amount))} ₫</b></span>`);
+        }
+        if (summary.month_count > 1) {
+            items.push(`<span class="fs-item">Số tháng: <b>${summary.month_count}</b></span>`);
+        }
+
+        const limitNote = (shownCount !== undefined && summary.tx_count > shownCount)
+            ? `<div class="fs-note">Đang hiển thị ${shownCount}/${summary.tx_count} giao dịch (giới hạn 500 dòng).</div>`
+            : '';
+
+        EL.filterSummary.innerHTML = `
+            <div class="fs-range">📌 ${describeFilterParams(params)}</div>
+            <div class="fs-items">${items.join('')}</div>
+            ${limitNote}
+        `;
+    }
+
+    function initFilterCategoryOptions() {
+        if (!EL.filterCategory || !EL.category) return;
+        const values = [...new Set(Array.from(EL.category.options)
+            .filter(opt => opt.value)
+            .map(opt => opt.value))].sort();
+
+        const current = EL.filterCategory.value;
+        EL.filterCategory.innerHTML = '<option value="">Tất cả danh mục</option>';
+        values.forEach(value => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value;
+            EL.filterCategory.appendChild(option);
+        });
+        EL.filterCategory.value = current;
+    }
+
+    // Keep the filter panel showing exactly the month the dashboard is showing
+    function syncFilterToMonth(monthValue) {
+        if (!monthValue) return;
+        if (EL.filterFrom) EL.filterFrom.value = monthValue;
+        if (EL.filterTo) EL.filterTo.value = monthValue;
+        filterState.period = 'custom';
+        highlightActiveChip(monthValue === monthKey(new Date()) ? 'this_month' : 'custom');
+    }
+
+    function selectMonthForDashboard(monthValue) {
+        if (EL.monthSelector && monthValue) {
+            EL.monthSelector.value = monthValue;
+            localStorage.setItem('selectedMonth', monthValue);
+        }
+        return fetchData(monthValue);
+    }
+
+    function applyPeriod(period) {
+        if (period === 'top_month') {
+            jumpToTopSpendingMonth();
+            return;
+        }
+
+        filterState.period = period;
+        if (period !== 'custom') {
+            const range = resolvePeriod(period);
+            if (EL.filterFrom) EL.filterFrom.value = range.from || '';
+            if (EL.filterTo) EL.filterTo.value = range.to || '';
+        }
+        highlightActiveChip(period);
+
+        // Single-month presets move the whole dashboard (balance/chart/budget) too
+        if (period === 'this_month' || period === 'last_month') {
+            selectMonthForDashboard(resolvePeriod(period).from);
+        } else {
+            applyFilters();
+        }
+    }
+
+    async function jumpToTopSpendingMonth() {
+        const insights = spendingInsights || await fetchSpendingInsights();
+        const top = insights && insights.top_month;
+        if (!top) {
+            showToast('Chưa có dữ liệu chi tiêu để phân tích', 'warning');
+            return;
+        }
+        syncFilterToMonth(top.month);
+        showToast(`Tháng chi nhiều nhất: ${formatMonthLabel(top.month)} · ${formatVND(Math.round(top.expense))} ₫`, 'info');
+        selectMonthForDashboard(top.month);
+    }
+
+    if (EL.filterChips) {
+        EL.filterChips.addEventListener('click', (e) => {
+            const chip = e.target.closest('.filter-chip');
+            if (chip && chip.dataset.period) applyPeriod(chip.dataset.period);
+        });
+    }
+
+    EL.filterApplyBtn?.addEventListener('click', () => {
+        // Typing a custom range switches the period over to custom
+        if ((EL.filterFrom && EL.filterFrom.value) || (EL.filterTo && EL.filterTo.value)) {
+            filterState.period = 'custom';
+            highlightActiveChip('custom');
+        }
+        applyFilters();
+    });
+
+    EL.filterResetBtn?.addEventListener('click', () => {
+        if (EL.filterType) EL.filterType.value = '';
+        if (EL.filterCategory) EL.filterCategory.value = '';
+        if (EL.filterMin) EL.filterMin.value = '';
+        if (EL.filterMax) EL.filterMax.value = '';
+        if (EL.filterKeyword) EL.filterKeyword.value = '';
+        if (EL.filterSort) EL.filterSort.value = 'date_desc';
+        applyPeriod('this_month');
+    });
+
+    EL.filterKeyword?.addEventListener('input', debounce(() => applyFilters(), 400));
+
+    // Exports exactly what the smart filter is showing (all data when "Tất cả" is picked)
+    EL.exportLink?.addEventListener('click', (e) => {
+        const count = parseInt(EL.exportLink.dataset.count || '0', 10);
+        if (!count) {
+            e.preventDefault();
+            showToast('Không có giao dịch nào để xuất với bộ lọc hiện tại', 'warning');
+            return;
+        }
+        showToast(`Đang xuất ${count} giao dịch · ${EL.exportLink.dataset.range || ''}`, 'info');
+    });
+
+    [EL.filterType, EL.filterCategory, EL.filterSort].forEach(control => {
+        control?.addEventListener('change', () => applyFilters());
+    });
+
+    [EL.filterMin, EL.filterMax].forEach(control => {
+        control?.addEventListener('change', () => applyFilters());
+        control?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                applyFilters();
+            }
+        });
+    });
+
+    // ========== MONTHLY SPENDING RANKING ==========
+    async function fetchSpendingInsights(months = null) {
+        if (months) insightState.months = months;
+        try {
+            const response = await fetch(`/api/spending-insights?months=${insightState.months}`);
+            const data = await response.json();
+            if (!data.success) throw new Error(data.error || 'Không tải được thống kê');
+            spendingInsights = data;
+            renderSpendingInsights(data);
+            return data;
+        } catch (error) {
+            console.error('Insights error:', error);
+            if (EL.insightSummary) EL.insightSummary.textContent = 'Không tải được thống kê chi tiêu.';
+            return null;
+        }
+    }
+
+    function renderSpendingInsights(data) {
+        if (!EL.insightRanking || !EL.insightSummary) return;
+
+        const ranking = (data.by_expense || []).slice(0, 8);
+        if (ranking.length === 0) {
+            EL.insightSummary.textContent = 'Chưa có dữ liệu chi tiêu để xếp hạng.';
+            EL.insightRanking.innerHTML = '';
+            return;
+        }
+
+        const top = data.top_month;
+        const average = data.average_expense || 0;
+        const diffPercent = average ? Math.round((top.expense / average - 1) * 100) : 0;
+        const compareText = diffPercent >= 0
+            ? `cao hơn ${diffPercent}% so với mức trung bình ${formatVND(Math.round(average))} ₫/tháng`
+            : `thấp hơn ${Math.abs(diffPercent)}% so với mức trung bình ${formatVND(Math.round(average))} ₫/tháng`;
+
+        EL.insightSummary.innerHTML = `
+            <div class="is-main">🔥 <b>${formatMonthLabel(top.month)}</b> là tháng bạn chi nhiều nhất: <b>${formatVND(Math.round(top.expense))} ₫</b></div>
+            <div class="is-sub">${compareText} · ${top.tx_count} giao dịch${top.top_category ? ` · tốn nhất cho <b>${escapeHtml(top.top_category)}</b> (${formatVND(Math.round(top.top_category_amount))} ₫)` : ''}</div>
+            <div class="is-sub">Tổng chi ${formatVND(Math.round(data.total_expense))} ₫ trong ${data.months_with_spending} tháng có phát sinh chi tiêu</div>
+        `;
+
+        const maxExpense = ranking[0].expense || 1;
+        EL.insightRanking.innerHTML = ranking.map((item, index) => {
+            const width = Math.max(2, Math.round(item.expense / maxExpense * 100));
+            const isTop = index === 0;
+            return `
+                <button type="button" class="rank-row ${isTop ? 'rank-top' : ''}" data-month="${item.month}">
+                    <span class="rank-month">${isTop ? '🏆' : ''} ${formatMonthLabel(item.month)}</span>
+                    <span class="rank-bar-wrap"><span class="rank-bar" style="width:${width}%"></span></span>
+                    <span class="rank-amount">${formatVND(Math.round(item.expense))} ₫</span>
+                    <span class="rank-meta">${item.tx_count} GD${item.top_category ? ' · ' + escapeHtml(item.top_category) : ''}</span>
+                </button>
+            `;
+        }).join('');
+
+        EL.insightRanking.querySelectorAll('.rank-row').forEach(row => {
+            row.addEventListener('click', () => {
+                syncFilterToMonth(row.dataset.month);
+                selectMonthForDashboard(row.dataset.month);
+            });
+        });
+    }
+
+    EL.insightRange?.addEventListener('change', (e) => {
+        fetchSpendingInsights(parseInt(e.target.value, 10) || 12);
+    });
+
+    initFilterCategoryOptions();
+    runWhenIdle(() => fetchSpendingInsights(), 400);
+    // Populate Month Selector and handle change
+    if (EL.monthSelector) {
+        // First load: use the saved month (or this month) and let /api/data deliver
+        // the month list, so booting the page costs a single request instead of two
+        const savedMonth = localStorage.getItem('selectedMonth');
+        const bootMonth = savedMonth || new Date().toISOString().substring(0, 7);
+        EL.monthSelector.value = bootMonth;
+        syncFilterToMonth(bootMonth);
+        fetchData(bootMonth);
 
         EL.monthSelector.addEventListener('change', (e) => {
             const selectedMonth = e.target.value;
             localStorage.setItem('selectedMonth', selectedMonth);
+            syncFilterToMonth(selectedMonth);
             fetchData(selectedMonth);
         });
     }
@@ -1380,14 +1743,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // Fetch budget status on load
-    fetchBudgetStatus();
+    // Budget status is loaded together with the selected month in fetchData().
 
     // ========== ASSETS & SAVINGS LOGIC ==========
     const assetColors = {
         'Cash': 'bg-gradient-to-r from-green-400 to-green-500', // emerald
         'Bank': 'bg-gradient-to-r from-blue-400 to-blue-500', // blue
         'Savings': 'bg-gradient-to-r from-purple-400 to-purple-500', // purple
+        'Fund': 'bg-gradient-to-r from-pink-400 to-pink-500', // fund
+        'Cumulative': 'bg-gradient-to-r from-cyan-400 to-cyan-500',
         'Stock': 'bg-gradient-to-r from-red-400 to-red-500', // red
         'Crypto': 'bg-gradient-to-r from-yellow-400 to-yellow-500', // yellow
         'Real Estate': 'bg-gradient-to-r from-indigo-400 to-indigo-500', // indigo
@@ -1397,7 +1761,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function getAssetIcon(type) {
         const icons = {
-            'Cash': '💵', 'Bank': '🏦', 'Savings': '🐖', 'Cumulative': '📈',
+            'Cash': '💵', 'Bank': '🏦', 'Savings': '🐖', 'Cumulative': '📈', 'Fund': '📜',
             'Stock': '📉', 'Crypto': '₿', 'Real Estate': '🏠', 'Gold': '🥇', 'Other': '📦'
         };
         return icons[type] || '💰';
@@ -1422,9 +1786,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // Separate Assets
             const liquidTypes = ['Cash', 'Bank', 'Other'];
-            // Everything else goes to Savings/Investments unless explicitly specified?
-            // Let's stick to the user's implicit logic: Cash/Bank/Other -> Liquid.
-            // Savings/Cumulative/Stock/Crypto/RealEstate/Gold -> Savings.
+            // Everything else goes to Savings/Investments
 
             assets.forEach(a => {
                 const isLiquid = liquidTypes.includes(a.type);
@@ -1432,7 +1794,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!container) return;
 
                 const card = document.createElement('div');
-                card.className = 'asset-card';
+                card.className = `asset-card ${assetColors[a.type] || 'bg-gray-500'}`;
 
                 // Calculate Savings Info if applicable
                 let footerInfo = '';
@@ -1489,21 +1851,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (expectedInterest > 0) {
                         extraValue = `<div style="font-size: 0.8rem; color: #6ee7b7; font-weight: 600;">+${formatVND(expectedInterest.toFixed(0))}</div>`;
                     }
+
+                    // Fund Smart Tracking
+                    if (a.type === 'Fund' && a.units > 0) {
+                        const totalNAV = a.units * a.current_nav;
+                        const profit = totalNAV - (a.units * a.purchase_price);
+                        const profitPercent = (profit / (a.units * a.purchase_price) * 100).toFixed(2);
+                        const color = profit >= 0 ? '#10b981' : '#ef4444';
+
+                        extraValue = `
+                            <div style="font-size: 0.75rem; background: rgba(0,0,0,0.2); padding: 0.4rem; border-radius: 0.5rem; margin-top: 0.5rem;">
+                                <div style="display: flex; justify-content: space-between;">
+                                    <span>Lãi/Lỗ:</span>
+                                    <span style="color: ${color}; font-weight: 700;">${profit >= 0 ? '+' : ''}${formatVND(profit.toFixed(0))} (${profitPercent}%)</span>
+                                </div>
+                                <div style="display: flex; justify-content: space-between; opacity: 0.8; font-size: 0.7rem;">
+                                    <span>Đơn giá:</span>
+                                    <span>${formatVND(a.current_nav)}</span>
+                                </div>
+                            </div>
+                        `;
+                        // Update amount to show current total market value
+                        a.amount = totalNAV;
+                    }
                 }
 
                 card.innerHTML = `
                     <div class="asset-actions">
-                        <button class="asset-action-btn edit-asset-btn" data-asset='${JSON.stringify(a).replace(/'/g, "&apos;")}' title="Edit">
+                        <button class="asset-action-btn edit-asset-btn" data-asset-raw='${JSON.stringify(a).replace(/'/g, "&apos;")}' title="Edit">
                             <i class="fas fa-pen"></i>
                         </button>
                     </div>
-                    <div class="asset-type">${getAssetIcon(a.type)} ${a.type}</div>
-                    <div class="asset-name">${a.name}</div>
-                    <div class="asset-amount">${formatVND(a.amount)} ₫</div>
+                    <div class="asset-type" style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.9;">${getAssetIcon(a.type)} ${a.type}</div>
+                    <div class="asset-name" style="font-size: 1.1rem; font-weight: 700; margin: 0.2rem 0;">${a.name}</div>
+                    <div class="asset-amount" style="font-size: 1.4rem; font-weight: 800; font-family: 'IBM Plex Sans', sans-serif;">${formatVND(a.amount)} ₫</div>
                     ${extraValue}
                     ${footerInfo}
                     ${progressBar}
                 `;
+
+                // Add click listener to the pen
+                card.querySelector('.edit-asset-btn').onclick = (e) => {
+                    e.stopPropagation();
+                    const rawData = e.currentTarget.getAttribute('data-asset-raw');
+                    editAsset(JSON.parse(rawData));
+                };
+
                 container.appendChild(card);
             });
 
@@ -1517,6 +1910,30 @@ document.addEventListener('DOMContentLoaded', () => {
                     opt.value = a.id;
                     opt.textContent = `${a.name} (${formatVND(a.amount)})`;
                     EL.assetSelect.appendChild(opt);
+                });
+            }
+
+            // Populate Funding Source dropdown in Asset Modal
+            const fundingSource = document.getElementById('asset-source-id');
+            if (fundingSource) {
+                while (fundingSource.options.length > 1) fundingSource.remove(1);
+                assets.filter(a => liquidTypes.includes(a.type)).forEach(a => {
+                    const opt = document.createElement('option');
+                    opt.value = a.id;
+                    opt.textContent = `${a.name} (${formatVND(a.amount)})`;
+                    fundingSource.appendChild(opt);
+                });
+            }
+
+            // Populate Withdrawal Target dropdown
+            const withdrawTarget = document.getElementById('withdraw-target-id');
+            if (withdrawTarget) {
+                withdrawTarget.innerHTML = '';
+                assets.filter(a => liquidTypes.includes(a.type)).forEach(a => {
+                    const opt = document.createElement('option');
+                    opt.value = a.id;
+                    opt.textContent = `${a.name} (${formatVND(a.amount)})`;
+                    withdrawTarget.appendChild(opt);
                 });
             }
 
@@ -1561,9 +1978,31 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('asset-end-date').value = asset.end_date || '';
             document.getElementById('asset-auto').value = asset.auto_contribution ? formatVND(asset.auto_contribution) : '';
 
+            // Fund Details
+            const fundDiv = document.getElementById('fund-details');
+            if (fundDiv) {
+                fundDiv.style.display = asset.type === 'Fund' ? 'block' : 'none';
+                document.getElementById('asset-units').value = asset.units || '';
+                document.getElementById('asset-nav').value = asset.current_nav ? formatVND(asset.current_nav) : '';
+                document.getElementById('asset-purchase-price').value = asset.purchase_price ? formatVND(asset.purchase_price) : '';
+            }
+
+            // Funding source only for new assets
+            const fundingGroup = document.getElementById('funding-source-group');
+            if (fundingGroup) fundingGroup.style.display = 'none';
+
             document.getElementById('delete-asset-btn').style.display = 'block';
+            document.getElementById('withdraw-asset-btn').style.display = (asset.type !== 'Cash' && asset.type !== 'Bank') ? 'block' : 'none';
         }
     };
+
+    // Asset Type Change logic
+    document.getElementById('asset-type')?.addEventListener('change', (e) => {
+        const fundDiv = document.getElementById('fund-details');
+        if (fundDiv) {
+            fundDiv.style.display = e.target.value === 'Fund' ? 'block' : 'none';
+        }
+    });
 
     window.deleteAsset = async () => {
         const id = document.getElementById('asset-id').value;
@@ -1597,32 +2036,42 @@ document.addEventListener('DOMContentLoaded', () => {
             type: document.getElementById('asset-type').value,
             amount: getFullAmount(amountInput),
             interest_rate: parseFloat(document.getElementById('asset-interest').value) || 0,
+            term_months: parseInt(document.getElementById('asset-interest')?.dataset?.term) || 0,
             start_date: document.getElementById('asset-start-date').value || null,
             end_date: document.getElementById('asset-end-date').value || null,
-            auto_contribution: getFullAmount(autoInput)
+            auto_contribution: getFullAmount(autoInput),
+            source_asset_id: document.getElementById('asset-source-id')?.value || null,
+            units: parseFloat(document.getElementById('asset-units')?.value) || 0,
+            purchase_price: getFullAmount(document.getElementById('asset-purchase-price')),
+            current_nav: getFullAmount(document.getElementById('asset-nav'))
         };
 
-        const url = id ? `/api/assets/${id}` : '/api/assets';
-        const method = id ? 'PUT' : 'POST';
-
         try {
-            const res = await fetch(url, {
+            let url = '/api/assets';
+            let method = 'POST';
+            if (id) {
+                url = `/api/assets/${id}`;
+                method = 'PUT';
+            }
+
+            const response = await fetch(url, {
                 method: method,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data)
             });
-            const result = await res.json();
 
-            if (result.success || res.ok) {
+            if (response.ok) {
                 closeAssetModal();
-                showToast('Đã lưu tài sản thành công', 'success');
+                showToast(id ? 'Đã cập nhật tài sản' : 'Đã thêm tài sản mới', 'success');
                 fetchAssets();
+                fetchData(); // Refresh balance
             } else {
-                showToast(result.error || 'Không thể lưu tài sản', 'error');
+                const err = await response.json();
+                showToast(err.error || 'Thất bại', 'error');
             }
         } catch (e) {
             console.error(e);
-            showToast('Lỗi khi lưu tài sản', 'error');
+            showToast('Lỗi kết nối', 'error');
         }
     });
 
@@ -1632,169 +2081,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (assetAmount) setupSmartInput(assetAmount);
     if (assetAuto) setupSmartInput(assetAuto);
 
-    // Initial Fetch (Assets) logic is called inside fetchData usually, or separately?
-    // Let's check fetchData.
-    // fetchData is called on load? No, line 1673 ends the block.
-    // We need to make sure fetchAssets is called on load.
-    fetchAssets();
+    // Assets are loaded together with the selected month in fetchData().
 
-    // --- Bulk AI Import Logic ---
-
-    window.openBulkModal = () => {
-        if (EL.bulkModal) EL.bulkModal.style.display = 'block';
-        backToBulkInput();
-    };
-
-    window.closeBulkModal = () => {
-        if (EL.bulkModal) EL.bulkModal.style.display = 'none';
-    };
-
-    window.backToBulkInput = () => {
-        if (EL.bulkInputStep) EL.bulkInputStep.style.display = 'block';
-        if (EL.bulkReviewStep) EL.bulkReviewStep.style.display = 'none';
-        if (EL.bulkLoading) EL.bulkLoading.style.display = 'none';
-    };
-
-    document.getElementById('bulk-ai-btn')?.addEventListener('click', openBulkModal);
-
-    document.getElementById('bulk-extract-btn')?.addEventListener('click', async () => {
-        const text = document.getElementById('bulk-text-input').value;
-        if (!text.trim()) return showToast('Vui lòng dán văn bản trước!', 'warning');
-
-        if (text.length > 50000) {
-            if (!confirm("This is a very long text. Analysis might take longer or hit limits. Continue?")) return;
-        }
-
-        EL.bulkInputStep.style.display = 'none';
-        EL.bulkLoading.style.display = 'block';
-
-        try {
-            const response = await fetch('/api/ai/bulk-extract', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text })
-            });
-            const data = await response.json();
-
-            if (data.transactions) {
-                EL.detectedTransactions = data.transactions;
-                renderBulkReview();
-                EL.bulkLoading.style.display = 'none';
-                EL.bulkReviewStep.style.display = 'block';
-            } else {
-                alert(data.error || "Could not extract transactions.");
-                backToBulkInput();
-            }
-        } catch (error) {
-            console.error('Bulk extraction failed:', error);
-            showToast('Đã xảy ra lỗi khi phân tích', 'error');
-            backToBulkInput();
-        }
-    });
-
-    function renderBulkReview() {
-        if (!EL.bulkTableBody) return;
-        EL.bulkTableBody.innerHTML = '';
-        if (EL.detectedTransactions.length === 0) {
-            EL.bulkTableBody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 2rem; color: #94a3b8;">No transactions found in this text.</td></tr>';
-            return;
-        }
-
-        const standardCats = ["Food", "Rent", "Utilities", "Transport", "Groceries", "Shopping", "Entertainment", "Travel", "Health", "Salary", "Bonus", "Investment", "Other Income", "Other"];
-
-        EL.detectedTransactions.forEach((t, index) => {
-            const row = document.createElement('tr');
-            row.style.borderBottom = '1px solid #f1f5f9';
-
-            // Normalize category if AI hallucinated
-            const cat = standardCats.includes(t.category) ? t.category : "Other";
-
-            row.innerHTML = `
-                <td style="padding: 0.75rem;"><input type="checkbox" class="bulk-item-check" data-index="${index}" checked></td>
-                <td style="padding: 0.5rem;"><input type="date" class="bulk-edit-date" data-index="${index}" value="${t.date}" style="border:1px solid #e2e8f0; padding:0.2rem; border-radius:0.3rem; font-size:0.8rem;"></td>
-                <td style="padding: 0.5rem;">
-                    <input type="text" class="bulk-edit-desc" data-index="${index}" value="${t.description}" style="width:100%; border:1px solid #e2e8f0; padding:0.2rem; border-radius:0.3rem; font-size:0.8rem;">
-                    <div style="font-size:0.7rem; color:#94a3b8; margin-top:0.2rem; font-style:italic;">Source: "${t.original_snippet || 'N/A'}"</div>
-                </td>
-                <td style="padding: 0.5rem;">
-                    <select class="bulk-edit-cat" data-index="${index}" style="border:1px solid #e2e8f0; padding:0.2rem; border-radius:0.3rem; font-size:0.8rem;">
-                        ${standardCats.map(c => `<option value="${c}" ${cat === c ? 'selected' : ''}>${c}</option>`).join('')}
-                    </select>
-                </td>
-                <td style="padding: 0.5rem; text-align: right;">
-                    <div style="display:flex; align-items:center; justify-content:flex-end; gap:0.2rem;">
-                        <span style="font-weight:700; color: ${t.type === 'expense' ? '#ef4444' : '#10b981'};">${t.type === 'expense' ? '-' : '+'}</span>
-                        <input type="number" class="bulk-edit-amount" data-index="${index}" value="${t.amount}" style="width:80px; border:1px solid #e2e8f0; padding:0.2rem; border-radius:0.3rem; font-size:0.8rem; text-align:right;">
-                    </div>
-                </td>
-            `;
-            EL.bulkTableBody.appendChild(row);
-        });
-        updateBulkCount();
-    }
-
-    function updateBulkCount() {
-        const checked = document.querySelectorAll('.bulk-item-check:checked').length;
-        if (EL.bulkCountBadge) EL.bulkCountBadge.textContent = checked;
-    }
-
-    document.getElementById('bulk-select-all')?.addEventListener('change', (e) => {
-        document.querySelectorAll('.bulk-item-check').forEach(cb => cb.checked = e.target.checked);
-        updateBulkCount();
-    });
-
-    EL.bulkTableBody?.addEventListener('change', (e) => {
-        if (e.target.classList.contains('bulk-item-check')) updateBulkCount();
-    });
-
-    document.getElementById('bulk-confirm-btn')?.addEventListener('click', async () => {
-        const checks = document.querySelectorAll('.bulk-item-check:checked');
-        if (checks.length === 0) return alert("No transactions selected!");
-
-        const btn = document.getElementById('bulk-confirm-btn');
-        const originalText = btn.innerHTML;
-        btn.disabled = true;
-        btn.textContent = "Saving...";
-
-        const toSave = [];
-        checks.forEach(cb => {
-            const idx = cb.dataset.index;
-            const row = cb.closest('tr');
-            toSave.push({
-                date: row.querySelector('.bulk-edit-date').value,
-                description: row.querySelector('.bulk-edit-desc').value,
-                category: row.querySelector('.bulk-edit-cat').value,
-                amount: parseFloat(row.querySelector('.bulk-edit-amount').value),
-                type: EL.detectedTransactions[idx].type // Keep original type
-            });
-        });
-
-        try {
-            let successCount = 0;
-            for (const t of toSave) {
-                const res = await fetch('/add', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(t)
-                });
-                if (res.ok) successCount++;
-            }
-            showToast(`Đã nhập ${successCount} giao dịch thành công!`, 'success');
-            closeBulkModal();
-            fetchData();
-        } catch (error) {
-            console.error('Error saving bulk:', error);
-            showToast('Lỗi khi lưu giao dịch', 'error');
-        } finally {
-            btn.disabled = false;
-            btn.innerHTML = originalText;
-        }
-    });
-
-    window.onclick = (event) => {
-        if (event.target == EL.bulkModal) closeBulkModal();
-        if (event.target == EL.editModal) closeModal();
-    };
 
     // ========== RICH TEXT EDITOR ==========
     let savedSelection = null;
@@ -2301,6 +2589,81 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Init goals on page load
     initGoalYearSelector();
-    fetchGoals(new Date().getFullYear());
+    runWhenIdle(() => fetchGoals(new Date().getFullYear()), 1000);
+
+    // ========== WITHDRAWAL LOGIC ==========
+    window.openWithdrawalModal = (asset) => {
+        const modal = document.getElementById('withdrawal-modal');
+        if (!modal) return;
+
+        document.getElementById('withdraw-asset-id').value = asset.id;
+        document.getElementById('withdraw-asset-name').textContent = asset.name;
+        document.getElementById('withdraw-amount').value = formatVND(asset.amount);
+        document.getElementById('withdraw-max-hint').textContent = `Số dư khả dụng: ${formatVND(asset.amount)} ₫`;
+
+        modal.style.display = 'block';
+    };
+
+    window.closeWithdrawalModal = () => {
+        const modal = document.getElementById('withdrawal-modal');
+        if (modal) modal.style.display = 'none';
+    };
+
+    const withdrawBtnInModal = document.getElementById('withdraw-asset-btn');
+    if (withdrawBtnInModal) {
+        withdrawBtnInModal.onclick = () => {
+            const id = document.getElementById('asset-id').value;
+            const name = document.getElementById('asset-name').value;
+            const amountInput = document.getElementById('asset-amount');
+            const amountValue = getFullAmount(amountInput);
+
+            openWithdrawalModal({ id, name, amount: amountValue });
+            closeAssetModal();
+        };
+    }
+
+    document.getElementById('withdrawal-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+
+        const data = {
+            asset_id: document.getElementById('withdraw-asset-id').value,
+            target_asset_id: document.getElementById('withdraw-target-id').value,
+            amount: getFullAmount(document.getElementById('withdraw-amount'))
+        };
+
+        if (!data.target_asset_id) {
+            showToast('Vui lòng chọn tài khoản nhận tiền', 'warning');
+            return;
+        }
+
+        try {
+            const response = await fetch('/api/assets/withdraw', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data)
+            });
+
+            if (response.ok) {
+                closeWithdrawalModal();
+                showToast('Đã rút tiền thành công', 'success');
+                fetchAssets();
+                fetchData(); // Refresh transactions and balance
+            } else {
+                const err = await response.json();
+                showToast(err.error || 'Rút tiền thất bại', 'error');
+            }
+        } catch (e) {
+            console.error(e);
+            showToast('Lỗi kết nối', 'error');
+        }
+    });
+
+    // Close modals on escape key
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeAssetModal();
+            closeWithdrawalModal();
+        }
+    });
 
 });

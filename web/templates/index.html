@@ -5,12 +5,20 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Quản Lý Chi Tiêu</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <!-- Warm up the CDN connections early (faster startup) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+    <link rel="preconnect" href="https://cdn.socket.io" crossorigin>
+    <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+    <!-- Versioned URLs: refreshed automatically whenever the CSS/JS files change -->
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v=asset_version) }}">
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&display=swap"
         rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Deferred so the page renders before these libraries finish downloading -->
+    <script defer src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
 <body>
@@ -42,7 +50,7 @@
             <div class="quick-links" style="margin-top: 2rem;">
                 <h3>🔗 Liên Kết</h3>
                 <a href="/reports" class="sidebar-link">Báo Cáo Tháng</a>
-                <a href="/export" class="sidebar-link">Xuất Dữ Liệu</a>
+                <a href="/export" class="sidebar-link" title="Tải toàn bộ giao dịch (mọi tháng) ra CSV/Excel">Xuất tất cả dữ liệu</a>
                 <a href="/api/backup" class="sidebar-link" target="_blank">Sao Lưu</a>
                 <a href="/ag-quota" class="sidebar-link" style="color: #10b981; font-weight: 600;">Quota Dashboard</a>
             </div>
@@ -136,6 +144,25 @@
                     </div>
                 </section>
 
+                <!-- Monthly Spending Ranking: which month did I spend the most? -->
+                <section class="insight-section">
+                    <div
+                        style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.5rem;">
+                        <h3 style="margin: 0;">🏆 Tháng chi nhiều nhất</h3>
+                        <select id="insight-range"
+                            style="width: auto; padding: 0.45rem 0.9rem; border-radius: 0.6rem; border: 1px solid #e5e7eb; font-size: 0.85rem; font-weight: 600; background: white; color: #1f2937; cursor: pointer;">
+                            <option value="6">6 tháng gần đây</option>
+                            <option value="12" selected>12 tháng gần đây</option>
+                            <option value="24">24 tháng gần đây</option>
+                            <option value="120">Tất cả các tháng</option>
+                        </select>
+                    </div>
+                    <div id="insight-summary" class="insight-summary">Đang phân tích chi tiêu...</div>
+                    <div id="insight-ranking" class="insight-ranking"></div>
+                    <p class="insight-hint">💡 Bấm vào một tháng để lọc toàn bộ dashboard theo tháng đó. Giao dịch
+                        chuyển khoản giữa các tài sản (Transfer) không được tính vào xếp hạng chi tiêu.</p>
+                </section>
+
                 <!-- Budget Manager Section -->
                 <section class="budget-manager-section">
                     <div
@@ -217,57 +244,14 @@
                     </div>
                 </section>
 
-                <section class="ai-assistant-section">
-                    <div
-                        style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                        <h3 style="margin: 0;">✨ Trợ Lý AI</h3>
-                        <div style="display: flex; align-items: center; gap: 0.8rem;">
-                            <button id="bulk-ai-btn" title="Bulk Import from Text"
-                                style="background: rgba(255,255,255,0.2); color: white; border: none; border-radius: 0.5rem; padding: 0.4rem 0.8rem; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 0.3rem;">
-                                📋 Bulk Scan
-                            </button>
-                            <div style="display: flex; align-items: center; gap: 0.3rem; margin-left: 0.5rem;">
-                                <select id="model-selector"
-                                    style="background: rgba(255,255,255,0.2); color: white; border: 1px solid rgba(255,255,255,0.3); border-radius: 0.5rem; padding: 0.2rem 0.4rem; font-size: 0.75rem; outline: none; cursor: pointer;">
-                                    <option value="openai" style="color: black;">OpenAI</option>
-                                    <option value="gemini" style="color: black;">Gemini</option>
-                                </select>
-                            </div>
-                        </div>
-                    </div>
-                    <p style="margin-bottom: 1rem; opacity: 0.9;">"Chi 50k cà phê", "Lương 20 triệu", hoặc "Đặt ngân
-                        sách
-                        ăn uống 5 triệu"</p>
-                    <div class="ai-container" style="display: flex; gap: 0.5rem; align-items: stretch;">
-                        <input type="text" id="ai-input" placeholder="Nhập hoặc dùng 🎤 giọng nói..."
-                            autocomplete="off">
-                        <button id="voice-btn" title="Nhập bằng giọng nói" aria-label="Nhập bằng giọng nói"
-                            style="background: rgba(255,255,255,0.2); border: 2px solid rgba(255,255,255,0.3); border-radius: 0.75rem; padding: 0 1rem; cursor: pointer; transition: all 0.3s ease; display: flex; align-items: center; justify-content: center;">
-                            <span id="voice-icon" style="font-size: 1.3rem;">🎤</span>
-                        </button>
-                        <button id="ai-btn">
-                            <span class="btn-text">Hỏi AI</span>
-                            <span class="btn-icon">✨</span>
-                        </button>
-                        <div id="ai-loading">
-                            <span style="animation: spin 1s linear infinite; font-size: 1.5rem;">⏳</span>
-                        </div>
-                    </div>
-                    <div id="voice-status"
-                        style="display: none; margin-top: 0.75rem; padding: 0.5rem 1rem; background: rgba(255,255,255,0.2); border-radius: 0.5rem; font-size: 0.9rem;">
-                        <span id="voice-status-text">🎤 Listening...</span>
-                    </div>
-
-                </section>
-
-
                 <section class="add-transaction">
                     <h3>Thêm Giao Dịch</h3>
                     <form id="transaction-form">
                         <div class="form-group">
                             <label for="amount">Số tiền (đơn vị nghìn ₫)</label>
-                            <input type="text" id="amount" required placeholder="VD: 100 (= 100.000 ₫)"
+                            <input type="text" id="amount" required placeholder="VD: 100 (= 100.000 ₫) hoặc 76+133+45"
                                 autocomplete="off">
+                            <small class="amount-preview" id="amount-preview"></small>
                         </div>
 
                         <div class="form-group">
@@ -296,6 +280,7 @@
                                 <option value="Savings">🏦 Tiết kiệm</option>
                                 <option value="Other">Chi phí khác</option>
                             </select>
+                            <small class="category-suggestion" id="category-suggestion"></small>
                         </div>
                         <div class="form-group">
                             <label for="type">Loại</label>
@@ -312,8 +297,8 @@
                             </select>
                         </div>
                         <div class="form-group">
-                            <label for="description">Mô tả (Tùy chọn)</label>
-                            <input type="text" id="description" placeholder="Mô tả ngắn">
+                            <label for="description">Mô tả (Tùy chọn — sẽ tự gợi ý danh mục)</label>
+                            <input type="text" id="description" placeholder="VD: grab đi làm, ăn trưa...">
                         </div>
                         <div class="form-group">
                             <label for="date">Ngày</label>
@@ -327,10 +312,82 @@
                     <div
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
                         <h3 style="margin-bottom: 0;">Giao Dịch Gần Đây</h3>
-                        <a href="/export" class="export-btn"
+                        <a href="/export" id="export-link" class="export-btn"
+                            title="Xuất các giao dịch đang hiển thị theo bộ lọc (chọn 'Tất cả' để xuất toàn bộ)"
                             style="text-decoration: none; background-color: #10b981; color: white; padding: 0.5rem 1rem; border-radius: 0.5rem; font-size: 0.875rem; font-weight: 500;">Xuất
                             Excel</a>
                     </div>
+
+                    <!-- Smart Filter Panel -->
+                    <div class="filter-panel">
+                        <div class="filter-chips" id="filter-chips">
+                            <button type="button" class="filter-chip" data-period="this_month">Tháng này</button>
+                            <button type="button" class="filter-chip" data-period="last_month">Tháng trước</button>
+                            <button type="button" class="filter-chip" data-period="last_3">3 tháng</button>
+                            <button type="button" class="filter-chip" data-period="last_6">6 tháng</button>
+                            <button type="button" class="filter-chip" data-period="this_year">Năm nay</button>
+                            <button type="button" class="filter-chip" data-period="all">Tất cả</button>
+                            <button type="button" class="filter-chip chip-smart" data-period="top_month"
+                                title="Xem tháng bạn chi nhiều tiền nhất">🔥 Tháng chi nhiều nhất</button>
+                        </div>
+
+                        <div class="filter-grid">
+                            <div class="filter-field">
+                                <label for="filter-from">Từ tháng</label>
+                                <input type="month" id="filter-from">
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-to">Đến tháng</label>
+                                <input type="month" id="filter-to">
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-type">Loại</label>
+                                <select id="filter-type">
+                                    <option value="">Tất cả</option>
+                                    <option value="expense">Chi tiêu</option>
+                                    <option value="income">Thu nhập</option>
+                                </select>
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-category">Danh mục</label>
+                                <select id="filter-category">
+                                    <option value="">Tất cả danh mục</option>
+                                </select>
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-min">Tiền từ</label>
+                                <input type="text" id="filter-min" placeholder="VD: 100k" autocomplete="off">
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-max">Đến</label>
+                                <input type="text" id="filter-max" placeholder="VD: 5tr" autocomplete="off">
+                            </div>
+                            <div class="filter-field filter-field-wide">
+                                <label for="filter-keyword">Từ khóa (mô tả / danh mục)</label>
+                                <input type="text" id="filter-keyword" placeholder="VD: cà phê, grab..."
+                                    autocomplete="off">
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-sort">Sắp xếp</label>
+                                <select id="filter-sort">
+                                    <option value="date_desc">Mới nhất trước</option>
+                                    <option value="date_asc">Cũ nhất trước</option>
+                                    <option value="amount_desc">Số tiền lớn nhất</option>
+                                    <option value="amount_asc">Số tiền nhỏ nhất</option>
+                                    <option value="category_asc">Theo danh mục</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="filter-actions">
+                            <button type="button" id="filter-apply-btn" class="filter-apply">🔍 Lọc</button>
+                            <button type="button" id="filter-reset-btn" class="filter-reset">Xóa lọc</button>
+                            <span id="filter-auto-hint" class="filter-hint"></span>
+                        </div>
+
+                        <div id="filter-summary" class="filter-summary"></div>
+                    </div>
+
                     <ul id="transaction-list">
                         {% for transaction in transactions %}
                         <li class="transaction-item {{ transaction.type }}">
@@ -465,66 +522,6 @@
             </form>
         </div>
     </div>
-    <!-- Bulk Import Modal -->
-    <div id="bulk-modal" class="modal">
-        <div class="modal-content" style="max-width: 800px;">
-            <span class="close-btn" onclick="closeBulkModal()" aria-label="Đóng">&times;</span>
-            <h3 style="display: flex; align-items: center; gap: 0.5rem;">✨ AI Nhập Hàng Loạt</h3>
-
-            <div id="bulk-input-step">
-                <p style="font-size: 0.9rem; color: #64748b; margin-bottom: 1rem;">
-                    Dán nhật ký, ghi chú, hoặc lịch sử chat ở bên dưới. AI sẽ tự động tìm tất cả giao dịch.
-                </p>
-                <textarea id="bulk-text-input" placeholder="Ví dụ:
-12/1/2025: Chi 50k ăn trưa. 
-15/1/2025: Nhận lương 20 triệu..."
-                    style="width: 100%; height: 300px; padding: 1rem; border: 1px solid #e2e8f0; border-radius: 0.75rem; font-family: 'IBM Plex Sans', sans-serif; font-size: 0.95rem; margin-bottom: 1rem; outline: none; transition: border-color 0.2s;"></textarea>
-                <button id="bulk-extract-btn" style="background: var(--accent); font-weight: 700;">
-                    Quét bằng AI ✨
-                </button>
-            </div>
-
-            <div id="bulk-review-step" style="display: none;">
-                <p style="font-size: 0.9rem; color: #64748b; margin-bottom: 1rem;">
-                    Kiểm tra các giao dịch được phát hiện. Bỏ chọn những giao dịch không muốn nhập.
-                </p>
-                <div
-                    style="max-height: 400px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 0.75rem; margin-bottom: 1.5rem;">
-                    <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
-                        <thead style="background: #f8fafc; position: sticky; top: 0; z-index: 1;">
-                            <tr>
-                                <th style="padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left;"><input
-                                        type="checkbox" id="bulk-select-all" checked></th>
-                                <th style="padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left;">Ngày
-                                </th>
-                                <th style="padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left;">
-                                    Mô tả</th>
-                                <th style="padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left;">
-                                    Danh mục</th>
-                                <th style="padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: right;">
-                                    Số tiền</th>
-                            </tr>
-                        </thead>
-                        <tbody id="bulk-review-table-body">
-                            <!-- Rows injected by JS -->
-                        </tbody>
-                    </table>
-                </div>
-                <div style="display: flex; gap: 1rem;">
-                    <button onclick="backToBulkInput()"
-                        style="background: #f1f5f9; color: #475569; font-weight: 600;">Quay lại</button>
-                    <button id="bulk-confirm-btn" style="background: #10b981; font-weight: 700;">Nhập <span
-                            id="bulk-count-badge">0</span> giao dịch</button>
-                </div>
-            </div>
-
-            <div id="bulk-loading" style="display: none; text-align: center; padding: 3rem 0;">
-                <div style="animation: spin 1s linear infinite; font-size: 3rem; margin-bottom: 1rem;">⏳</div>
-                <p style="font-weight: 600; color: var(--primary);">AI đang phân tích ghi chú...</p>
-                <p style="font-size: 0.8rem; color: #94a3b8;">Có thể mất 10-20 giây cho văn bản dài.</p>
-            </div>
-        </div>
-    </div>
     <!-- Asset Management Modal -->
     <div id="asset-modal" class="modal">
         <div class="modal-content">
@@ -544,6 +541,7 @@
                         <option value="Cash">Tiền mặt</option>
                         <option value="Bank">Tài khoản ngân hàng</option>
                         <option value="Savings">Tiết kiệm</option>
+                        <option value="Fund">Chứng chỉ quỹ</option>
                         <option value="Cumulative">Quỹ tích lũy</option>
                         <option value="Stock">Cổ phiếu / Đầu tư</option>
                         <option value="Crypto">Crypto</option>
@@ -579,9 +577,45 @@
                         <label for="asset-auto">Tự động đóng góp hàng tháng</label>
                         <input type="text" id="asset-auto" placeholder="0" autocomplete="off">
                     </div>
+
+                    <!-- Fund Certificate Specific -->
+                    <div id="fund-details"
+                        style="display: none; border-top: 1px dashed #e5e7eb; margin-top: 1rem; padding-top: 1rem;">
+                        <h4 style="font-size: 0.9rem; margin-bottom: 0.5rem; color: var(--text-secondary);">Chi tiết
+                            Chứng chỉ quỹ</h4>
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                            <div class="form-group">
+                                <label for="asset-units">Số lượng chứng chỉ</label>
+                                <input type="number" id="asset-units" step="0.0001" placeholder="0.00">
+                            </div>
+                            <div class="form-group">
+                                <label for="asset-nav">NAV hiện tại (đơn vị ₫)</label>
+                                <input type="text" id="asset-nav" placeholder="0" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="asset-purchase-price">Giá mua trung bình (đơn vị ₫)</label>
+                            <input type="text" id="asset-purchase-price" placeholder="0" autocomplete="off">
+                        </div>
+                    </div>
+
+                    <!-- Funding Source -->
+                    <div id="funding-source-group"
+                        style="margin-top: 1rem; border-top: 1px dashed #e5e7eb; padding-top: 1rem;">
+                        <label for="asset-source-id">Trích tiền từ nguồn nào? (Tùy chọn)</label>
+                        <select id="asset-source-id"
+                            style="width: 100%; padding: 0.8rem; border-radius: 0.75rem; border: 1px solid #ddd; margin-top: 0.5rem;">
+                            <option value="">Không (Chỉ ghi nhận số dư)</option>
+                            <!-- Populated by JS -->
+                        </select>
+                        <p style="font-size: 0.75rem; color: #6b7280; margin-top: 0.3rem;">Chọn nếu bạn muốn tự động trừ
+                            tiền trong tài khoản ngân hàng khi tạo tài sản này.</p>
+                    </div>
                 </div>
 
                 <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">
+                    <button type="button" id="withdraw-asset-btn" class="withdraw-btn"
+                        style="background:#f59e0b; color: white; display: none;">Tất toán / Rút về</button>
                     <button type="button" id="delete-asset-btn" onclick="deleteAsset()"
                         style="background:var(--expense); display: none;">Xóa</button>
                     <button type="submit">Lưu tài sản</button>
@@ -672,7 +706,39 @@
         </div>
     </div>
 
-    <script src="{{ url_for('static', filename='js/script.js') }}"></script>
+    <!-- Withdrawal Modal -->
+    <div id="withdrawal-modal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn" onclick="closeWithdrawalModal()" aria-label="Đóng">&times;</span>
+            <div class="modal-header">
+                <h3>Tất toán / Rút tài sản</h3>
+            </div>
+            <form id="withdrawal-form">
+                <input type="hidden" id="withdraw-asset-id">
+                <div class="form-group">
+                    <label>Tài sản rút:</label>
+                    <div id="withdraw-asset-name" style="font-weight: 600; padding: 0.5rem 0;"></div>
+                </div>
+                <div class="form-group">
+                    <label for="withdraw-amount">Số tiền muốn rút</label>
+                    <input type="text" id="withdraw-amount" required placeholder="0" autocomplete="off">
+                    <p id="withdraw-max-hint" style="font-size: 0.75rem; color: #6b7280; margin-top: 0.2rem;"></p>
+                </div>
+                <div class="form-group">
+                    <label for="withdraw-target-id">Rút về tài khoản nào?</label>
+                    <select id="withdraw-target-id" required
+                        style="width: 100%; padding: 0.8rem; border-radius: 0.75rem; border: 1px solid #ddd; margin-top: 0.5rem;">
+                        <!-- Populated by JS -->
+                    </select>
+                </div>
+                <div style="margin-top: 1.5rem;">
+                    <button type="submit" style="background: #10b981; width: 100%;">Xác nhận rút tiền</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/script.js', v=asset_version) }}"></script>
 </body>
 
 </html>

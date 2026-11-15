@@ -1,6 +1,9 @@
 import sqlite3
 import os
+import re
+import math
 from contextlib import contextmanager
+from datetime import datetime
 from .models import Transaction, Budget
 
 class Storage:
@@ -64,7 +67,10 @@ class Storage:
                     start_date TEXT,
                     end_date TEXT,
                     auto_contribution REAL DEFAULT 0,
-                    last_updated_month TEXT
+                    last_updated_month TEXT,
+                    units REAL DEFAULT 0,
+                    purchase_price REAL DEFAULT 0,
+                    current_nav REAL DEFAULT 0
                 )
             ''')
 
@@ -86,11 +92,47 @@ class Storage:
                 )
             ''')
 
+            # Credentials Vault table (encrypted password at rest)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS credentials_vault (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    service_name TEXT NOT NULL,
+                    account_username TEXT NOT NULL,
+                    encrypted_password TEXT NOT NULL,
+                    notes TEXT,
+                    website TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+
+            # Category feedback table (accept/reject signals used for learning)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS category_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    description TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    acceptance INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(description, category)
+                )
+            ''')
+
             # Migrations: Add asset_id to transactions if missing
             cursor.execute("PRAGMA table_info(transactions)")
             columns = [col[1] for col in cursor.fetchall()]
             if 'asset_id' not in columns:
                 cursor.execute("ALTER TABLE transactions ADD COLUMN asset_id INTEGER")
+                
+            # Migration: Add new asset tracking columns if missing
+            cursor.execute("PRAGMA table_info(assets)")
+            asset_columns = [col[1] for col in cursor.fetchall()]
+            if 'units' not in asset_columns:
+                cursor.execute("ALTER TABLE assets ADD COLUMN units REAL DEFAULT 0")
+            if 'purchase_price' not in asset_columns:
+                cursor.execute("ALTER TABLE assets ADD COLUMN purchase_price REAL DEFAULT 0")
+            if 'current_nav' not in asset_columns:
+                cursor.execute("ALTER TABLE assets ADD COLUMN current_nav REAL DEFAULT 0")
                 
             # Seed initial assets (Only if empty)
             cursor.execute("SELECT count(*) FROM assets")
@@ -119,6 +161,7 @@ class Storage:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_transactions_asset ON transactions(asset_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_diary_date ON diary(date)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_goals_year ON financial_goals(year)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_vault_service_name ON credentials_vault(service_name)")
             
             conn.commit()
 
@@ -419,7 +462,10 @@ class Storage:
                     "start_date": row["start_date"],
                     "end_date": row["end_date"],
                     "auto_contribution": row["auto_contribution"],
-                    "last_updated_month": row["last_updated_month"]
+                    "last_updated_month": row["last_updated_month"],
+                    "units": row["units"] if "units" in row.keys() else 0,
+                    "purchase_price": row["purchase_price"] if "purchase_price" in row.keys() else 0,
+                    "current_nav": row["current_nav"] if "current_nav" in row.keys() else 0
                 })
             return assets
     
@@ -443,29 +489,29 @@ class Storage:
                     adjustment -= row['total']
             return adjustment
     
-    def add_asset(self, name, type, amount, interest_rate=0, term_months=0, start_date=None, end_date=None, auto_contribution=0, last_updated_month=None):
+    def add_asset(self, name, type, amount, interest_rate=0, term_months=0, start_date=None, end_date=None, auto_contribution=0, last_updated_month=None, units=0, purchase_price=0, current_nav=0):
         with self._conn() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute('''
-                    INSERT INTO assets (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month))
+                    INSERT INTO assets (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav))
                 new_id = cursor.lastrowid
                 conn.commit()
                 return new_id
             except sqlite3.IntegrityError:
                 return None
 
-    def update_asset(self, asset_id, name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month):
+    def update_asset(self, asset_id, name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units=0, purchase_price=0, current_nav=0):
         with self._conn() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute('''
                     UPDATE assets 
-                    SET name = ?, type = ?, amount = ?, interest_rate = ?, term_months = ?, start_date = ?, end_date = ?, auto_contribution = ?, last_updated_month = ?
+                    SET name = ?, type = ?, amount = ?, interest_rate = ?, term_months = ?, start_date = ?, end_date = ?, auto_contribution = ?, last_updated_month = ?, units = ?, purchase_price = ?, current_nav = ?
                     WHERE id = ?
-                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, asset_id))
+                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, asset_id))
                 conn.commit()
                 return True
             except sqlite3.IntegrityError:
@@ -495,6 +541,88 @@ class Storage:
             cursor.execute("SELECT DISTINCT substr(date, 1, 7) as month FROM transactions ORDER BY month DESC")
             months = [row['month'] for row in cursor.fetchall() if row['month']]
             return months
+
+    # ========== Credentials Vault Methods ==========
+    def get_credentials(self):
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT id, service_name, account_username, encrypted_password, notes, website, created_at, updated_at
+                FROM credentials_vault
+                ORDER BY updated_at DESC, id DESC
+            ''')
+            rows = cursor.fetchall()
+            credentials = []
+            for row in rows:
+                credentials.append({
+                    'id': row['id'],
+                    'service_name': row['service_name'],
+                    'account_username': row['account_username'],
+                    'encrypted_password': row['encrypted_password'],
+                    'notes': row['notes'],
+                    'website': row['website'],
+                    'created_at': row['created_at'],
+                    'updated_at': row['updated_at']
+                })
+            return credentials
+
+    def get_credential_by_id(self, credential_id):
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT id, service_name, account_username, encrypted_password, notes, website, created_at, updated_at
+                FROM credentials_vault
+                WHERE id = ?
+            ''', (credential_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                'id': row['id'],
+                'service_name': row['service_name'],
+                'account_username': row['account_username'],
+                'encrypted_password': row['encrypted_password'],
+                'notes': row['notes'],
+                'website': row['website'],
+                'created_at': row['created_at'],
+                'updated_at': row['updated_at']
+            }
+
+    def add_credential(self, service_name, account_username, encrypted_password, notes=None, website=None):
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO credentials_vault (service_name, account_username, encrypted_password, notes, website, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            ''', (service_name, account_username, encrypted_password, notes, website))
+            new_id = cursor.lastrowid
+            conn.commit()
+            return new_id
+
+    def update_credential(self, credential_id, service_name, account_username, encrypted_password=None, notes=None, website=None):
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            if encrypted_password is not None:
+                cursor.execute('''
+                    UPDATE credentials_vault
+                    SET service_name = ?, account_username = ?, encrypted_password = ?, notes = ?, website = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                ''', (service_name, account_username, encrypted_password, notes, website, credential_id))
+            else:
+                cursor.execute('''
+                    UPDATE credentials_vault
+                    SET service_name = ?, account_username = ?, notes = ?, website = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                ''', (service_name, account_username, notes, website, credential_id))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def delete_credential(self, credential_id):
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM credentials_vault WHERE id = ?', (credential_id,))
+            conn.commit()
+            return cursor.rowcount > 0
 
     # ========== Financial Goals Methods ==========
     def add_goal(self, title, target_amount, goal_type, year, icon='🎯', color='#6366f1', notes=None):
@@ -621,3 +749,413 @@ class Storage:
                 return float(res['total']) if res['total'] is not None else 0.0
             
             return None
+
+    # ========== Smart Transaction Filtering & Spending Insights ==========
+
+    # Category used for movements between the user's own assets (not real spending)
+    TRANSFER_CATEGORY = 'Transfer'
+
+    SORT_OPTIONS = {
+        'date_desc': 'date DESC, id DESC',
+        'date_asc': 'date ASC, id ASC',
+        'amount_desc': 'amount DESC, date DESC',
+        'amount_asc': 'amount ASC, date DESC',
+        'category_asc': 'category ASC, date DESC',
+    }
+
+    @staticmethod
+    def _build_transaction_filter(start_date=None, end_date=None, months=None,
+                                  tx_type=None, category=None,
+                                  min_amount=None, max_amount=None, keyword=None):
+        """Build a reusable WHERE clause + params shared by every filter query"""
+        clauses = []
+        params = []
+
+        if start_date:
+            clauses.append('substr(date, 1, 10) >= ?')
+            params.append(str(start_date)[:10])
+
+        if end_date:
+            clauses.append('substr(date, 1, 10) <= ?')
+            params.append(str(end_date)[:10])
+
+        if months:
+            clean_months = [m for m in months if m]
+            if clean_months:
+                placeholders = ', '.join('?' for _ in clean_months)
+                clauses.append(f'substr(date, 1, 7) IN ({placeholders})')
+                params.extend(clean_months)
+
+        if tx_type in ('income', 'expense'):
+            clauses.append('type = ?')
+            params.append(tx_type)
+
+        if category:
+            clauses.append('category = ?')
+            params.append(category)
+
+        if min_amount is not None:
+            clauses.append('amount >= ?')
+            params.append(float(min_amount))
+
+        if max_amount is not None:
+            clauses.append('amount <= ?')
+            params.append(float(max_amount))
+
+        if keyword:
+            clauses.append("(LOWER(COALESCE(description, '')) LIKE ? OR LOWER(category) LIKE ?)")
+            like = f"%{str(keyword).strip().lower()}%"
+            params.extend([like, like])
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        return where, params
+
+    def filter_transactions(self, limit=500, sort='date_desc', **filters):
+        """Return transactions matching the given filters.
+
+        Supported filters: start_date, end_date, months (list of 'YYYY-MM'),
+        tx_type ('income'/'expense'), category, min_amount, max_amount, keyword.
+        Pass limit=None to fetch every matching row (used by the CSV export).
+        """
+        where, params = self._build_transaction_filter(**filters)
+        order_by = self.SORT_OPTIONS.get(sort, self.SORT_OPTIONS['date_desc'])
+        query = f'SELECT * FROM transactions {where} ORDER BY {order_by}'
+
+        if limit is not None:
+            try:
+                limit = max(1, min(int(limit), 5000))
+            except (TypeError, ValueError):
+                limit = 500
+            query += ' LIMIT ?'
+            params = params + [limit]
+
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            return [
+                Transaction(
+                    id=row['id'],
+                    amount=row['amount'],
+                    category=row['category'],
+                    type=row['type'],
+                    description=row['description'],
+                    date=row['date'],
+                    asset_id=row['asset_id']
+                )
+                for row in cursor.fetchall()
+            ]
+
+    def get_filter_summary(self, **filters):
+        """Aggregated numbers for the currently filtered transaction set"""
+        where, params = self._build_transaction_filter(**filters)
+        expense_only = f"{where} {'AND' if where else 'WHERE'} type = 'expense'"
+
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f'''
+                SELECT COUNT(*) AS tx_count,
+                       SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) AS income,
+                       SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) AS expense,
+                       SUM(CASE WHEN type = 'expense' THEN 1 ELSE 0 END) AS expense_count,
+                       MIN(date) AS first_date,
+                       MAX(date) AS last_date,
+                       COUNT(DISTINCT substr(date, 1, 7)) AS month_count
+                FROM transactions {where}
+            ''', params)
+            row = cursor.fetchone()
+
+            income = float(row['income'] or 0.0)
+            expense = float(row['expense'] or 0.0)
+            expense_count = int(row['expense_count'] or 0)
+
+            cursor.execute(f'''
+                SELECT category, amount, date, description
+                FROM transactions {expense_only}
+                ORDER BY amount DESC
+                LIMIT 1
+            ''', params)
+            biggest = cursor.fetchone()
+
+            cursor.execute(f'''
+                SELECT category, SUM(amount) AS total
+                FROM transactions {expense_only}
+                GROUP BY category
+                ORDER BY total DESC
+                LIMIT 1
+            ''', params)
+            top_category = cursor.fetchone()
+
+        return {
+            'tx_count': int(row['tx_count'] or 0),
+            'income': income,
+            'expense': expense,
+            'net': income - expense,
+            'expense_count': expense_count,
+            'avg_expense': (expense / expense_count) if expense_count else 0.0,
+            'first_date': row['first_date'],
+            'last_date': row['last_date'],
+            'month_count': int(row['month_count'] or 0),
+            'top_category': {
+                'category': top_category['category'],
+                'total': float(top_category['total'] or 0.0)
+            } if top_category else None,
+            'biggest_expense': {
+                'category': biggest['category'],
+                'amount': float(biggest['amount'] or 0.0),
+                'date': biggest['date'],
+                'description': biggest['description'] or ''
+            } if biggest else None
+        }
+
+    def get_monthly_totals(self, limit=None):
+        """Income / expense / transaction count grouped by month ('YYYY-MM'), newest first.
+
+        Moves between the user's own assets ('Transfer') are skipped: both legs cancel
+        out, so counting them would distort the spending ranking.
+        """
+        query = '''
+            SELECT substr(date, 1, 7) AS month,
+                   SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) AS income,
+                   SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) AS expense,
+                   COUNT(*) AS tx_count
+            FROM transactions
+            WHERE date IS NOT NULL AND length(date) >= 7
+                  AND COALESCE(category, '') <> ?
+            GROUP BY month
+            ORDER BY month DESC
+        '''
+        params = [self.TRANSFER_CATEGORY]
+        if limit:
+            query += ' LIMIT ?'
+            params.append(int(limit))
+
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            return [{key: row[key] for key in row.keys()} for row in cursor.fetchall()]
+
+    def get_top_expense_category_by_month(self):
+        """Map month ('YYYY-MM') -> the category that consumed the most money that month"""
+        result = {}
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT substr(date, 1, 7) AS month, category, SUM(amount) AS total
+                FROM transactions
+                WHERE type = 'expense' AND date IS NOT NULL AND length(date) >= 7
+                      AND COALESCE(category, '') <> ?
+                GROUP BY month, category
+                ORDER BY month DESC, total DESC
+            ''', (self.TRANSFER_CATEGORY,))
+            for row in cursor.fetchall():
+                month = row['month']
+                # Rows come back sorted by total DESC, so the first hit per month is the top one
+                if month not in result:
+                    result[month] = {
+                        'category': row['category'],
+                        'total': float(row['total'] or 0.0)
+                    }
+        return result
+
+    # ---------- Category suggestion (learned from past transactions) ----------
+
+    @staticmethod
+    def _tokenize_description(text):
+        """Split a description into comparable, unicode-aware tokens (Vietnamese safe)."""
+        return {
+            token for token in re.split(r'[^\w]+', str(text).lower(), flags=re.UNICODE)
+            if len(token) >= 2
+        }
+
+    def suggest_category(self, description, tx_type=None, limit=3000, user_feedback=None):
+        """Guess the best category for a description by learning from past transactions.
+
+        Returns top 3 suggestions with confidence scores.
+
+        Past rows are grouped by (lowercased description, category) so a note that was
+        reused often keeps more weight than a one-off one. Matching favours an exact
+        description first, then shared keyword overlap, always weighted by how often
+        the description appeared before.
+
+        user_feedback: dict mapping category -> 1 (accepted) or -1 (rejected), used
+                       to boost/dampen category scores based on user behavior.
+
+        Returns a dict with:
+            - categories: list of top 3 category suggestions with scores
+            - best_category: the top category
+            - confidence: ratio of best score to runner-up
+        """
+        text = str(description or '').strip().lower()
+        empty = {
+            'categories': [], 'category': None, 'best_category': None, 'confidence': 0.0,
+            'score': 0.0, 'matched_description': None, 'sample_size': 0,
+            'confident': False
+        }
+        if not text:
+            return empty
+
+        text_tokens = self._tokenize_description(text)
+
+        query = '''
+            SELECT COALESCE(description, '') AS description,
+                   category,
+                   COUNT(*) AS occurrences,
+                   MAX(date) AS last_date
+            FROM transactions
+            WHERE description IS NOT NULL AND TRIM(description) <> ''
+                  AND COALESCE(category, '') <> ?
+        '''
+        params = [self.TRANSFER_CATEGORY]
+        if tx_type in ('income', 'expense'):
+            query += ' AND type = ?'
+            params.append(tx_type)
+        query += '''
+            GROUP BY LOWER(description), category
+            ORDER BY occurrences DESC
+            LIMIT ?
+        '''
+        try:
+            params.append(max(1, int(limit)))
+        except (TypeError, ValueError):
+            params.append(3000)
+
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+
+        if not rows:
+            return empty
+
+        # Document frequency per token: rare words such as "grab" carry far more
+        # signal than common ones such as "đi", so matches stop being dominated by
+        # filler words that appear in hundreds of unrelated descriptions.
+        df = {}
+        for row in rows:
+            for token in self._tokenize_description(row['description']):
+                df[token] = df.get(token, 0) + 1
+        total_docs = len(rows)
+
+        def idf(token):
+            count = df.get(token)
+            if not count:
+                return 0.0  # unseen word -> ignored, so new words don't punish a match
+            return math.log(1.0 + total_docs / (1.0 + count))
+
+        # Keep the strongest past row per category so a pile of weak matches can
+        # never outvote one really close match.
+        best_by_category = {}
+        for row in rows:
+            past = (row['description'] or '').strip().lower()
+            if not past:
+                continue
+
+            if past == text:
+                similarity = 1.0
+            else:
+                past_tokens = self._tokenize_description(past)
+                if not past_tokens:
+                    continue
+
+                shared = text_tokens & past_tokens
+                if not shared:
+                    continue
+
+                shared_idf = sum(idf(token) for token in shared)
+                union_idf = shared_idf + sum(
+                    idf(token) for token in (text_tokens | past_tokens) - shared
+                )
+                if union_idf <= 0:
+                    continue
+
+                similarity = shared_idf / union_idf
+                # "ăn sáng" being part of "đi ăn sáng" is a strong hint
+                if text in past or past in text:
+                    similarity = min(1.0, similarity + 0.2)
+
+            occurrences = int(row['occurrences'] or 1)
+            # A frequently reused description weighs up to twice a one-off entry
+            weight = 1.0 + min(occurrences, 50) / 50.0
+            base_score = similarity * weight
+
+            # Apply user feedback adjustment
+            feedback_adj = 1.0
+            if user_feedback and row['category'] in user_feedback:
+                if user_feedback[row['category']] == 1:  # accepted
+                    feedback_adj = 1.2  # boost accepted categories
+                elif user_feedback[row['category']] == -1:  # rejected
+                    feedback_adj = 0.8  # dampen rejected categories
+
+            final_score = base_score * feedback_adj
+
+            previous = best_by_category.get(row['category'])
+            if previous is None or final_score > previous['score']:
+                best_by_category[row['category']] = {
+                    'score': final_score,
+                    'similarity': similarity,
+                    'matched_description': row['description'],
+                    'occurrences': occurrences,
+                    'last_date': row['last_date'],
+                }
+
+        if not best_by_category:
+            empty['sample_size'] = len(rows)
+            return empty
+
+        ranked = sorted(best_by_category.items(), key=lambda item: item[1]['score'], reverse=True)
+        best_category, best = ranked[0]
+        runner_up_score = ranked[1][1]['score'] if len(ranked) > 1 else 0.0
+        confidence = best['score'] / (best['score'] + runner_up_score) if (best['score'] + runner_up_score) else 0.0
+
+        # Build top 3 suggestions
+        suggestions = []
+        for i, (cat, data) in enumerate(ranked[:3]):
+            suggestions.append({
+                'category': cat,
+                'score': round(data['score'], 2),
+                'similarity': round(data['similarity'], 4),
+                'matched_description': data['matched_description'],
+                'occurrences': data['occurrences'],
+                'rank': i + 1
+            })
+
+        return {
+            'categories': suggestions,
+            'category': best_category,  # backwards compatible single-suggestion field
+            'best_category': best_category,
+            'confidence': round(confidence, 4),
+            'score': round(best['score'], 2),
+            'similarity': round(best['similarity'], 4),
+            'matched_description': best['matched_description'],
+            'sample_size': len(rows),
+            'confident': best['similarity'] >= 0.35 and confidence >= 0.5
+        }
+
+    def record_category_feedback(self, description, category, accepted):
+        """Record user feedback on a category suggestion.
+
+        Args:
+            description: The transaction description
+            category: The suggested category
+            accepted: True if user accepted, False if rejected
+        """
+        sign = 1 if accepted else -1
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT OR REPLACE INTO category_feedback (description, category, acceptance, created_at)
+                VALUES (?, ?, ?, ?)
+            ''', (str(description).strip(), str(category), sign, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+            conn.commit()
+
+    def get_category_feedback(self):
+        """Get all category feedback records from the database.
+
+        Returns a list of dicts with keys: description, category, acceptance, created_at
+        acceptance: 1 for accepted, -1 for rejected
+        """
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT description, category, acceptance, created_at FROM category_feedback ORDER BY created_at DESC')
+            columns = [col[0] for col in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
