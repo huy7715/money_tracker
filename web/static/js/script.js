@@ -1,7 +1,10 @@
-// --- Constants & Shared RegExps (js-hoist-regexp) ---
+// --- Constants, Shared RegExps & Cached Formatters ---
 const WHITESPACE_REGEX = /\s+/g;
 const DOT_REGEX = /\./g;
 const COMMA_REGEX = /,/g;
+const VND_FORMATTER = new Intl.NumberFormat('vi-VN');
+const TIME_FORMATTER = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' });
+const DATE_FORMATTER = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
 // --- Toast Notification System ---
 function showToast(message, type = 'success', duration = 3000) {
@@ -35,14 +38,13 @@ function showToast(message, type = 'success', duration = 3000) {
 }
 
 // --- Relative Date Formatter ---
-function formatRelativeDate(dateStr) {
+function formatRelativeDate(dateStr, now = new Date()) {
     if (!dateStr) return '';
-    const now = new Date();
     const date = new Date(dateStr.replace(' ', 'T'));
     const diffMs = now - date;
-    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+    const diffDays = Math.floor(diffMs / 86400000);
 
-    const time = date.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    const time = TIME_FORMATTER.format(date);
 
     if (diffDays === 0) {
         // Check if actually today
@@ -51,7 +53,7 @@ function formatRelativeDate(dateStr) {
     }
     if (diffDays === 1) return `Hôm qua ${time}`;
     if (diffDays < 7) return `${diffDays} ngày trước`;
-    return date.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }) + ` ${time}`;
+    return `${DATE_FORMATTER.format(date)} ${time}`;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -70,10 +72,11 @@ document.addEventListener('DOMContentLoaded', () => {
             (EL.diaryContent && EL.diaryContent.contains(document.activeElement));
     };
 
-    // --- Socket.IO Real-time Sync ---
+    // --- Socket.IO Real-time Sync (coalesced to prevent duplicate refresh storms) ---
     const socket = io();
+    let lastLocalRefreshAt = 0;
+    let socketRefreshTimer = null;
     socket.on('data_updated', (data) => {
-        console.log('Real-time update received:', data);
         if (data.type === 'diary') {
             const currentDiaryDate = EL.diaryDate ? EL.diaryDate.value : null;
             if (data.date === currentDiaryDate && !diaryDirty && !isDiaryEditing()) {
@@ -84,8 +87,13 @@ document.addEventListener('DOMContentLoaded', () => {
             const year = EL.goalYearSelector ? parseInt(EL.goalYearSelector.value) : new Date().getFullYear();
             fetchGoals(year);
         } else {
-            const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
-            fetchData(selectedMonth);
+            // Skip redundant refetch if this tab just initiated a refresh within 500ms
+            if (Date.now() - lastLocalRefreshAt < 500) return;
+            clearTimeout(socketRefreshTimer);
+            socketRefreshTimer = setTimeout(() => {
+                const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
+                fetchData(selectedMonth);
+            }, 150);
         }
     });
 
@@ -177,24 +185,34 @@ document.addEventListener('DOMContentLoaded', () => {
         deleteGoalBtn: document.getElementById('delete-goal-btn')
     };
 
-    // --- Interactive Cursor Glow ---
+    // --- Interactive Cursor Glow (1 rAF per frame, GPU-composited) ---
     const glow = document.getElementById('cursor-glow');
     if (glow) {
-        document.addEventListener('mousemove', (e) => {
-            const x = e.clientX;
-            const y = e.clientY;
+        let glowRaf = 0;
+        let glowX = 0;
+        let glowY = 0;
+        let glowVisible = false;
 
-            // Using requestAnimationFrame for performance
-            requestAnimationFrame(() => {
-                glow.style.transform = `translate(calc(${x}px - 50%), calc(${y}px - 50%))`;
-                glow.style.opacity = '1';
-            });
-        });
+        document.addEventListener('mousemove', (e) => {
+            glowX = e.clientX;
+            glowY = e.clientY;
+            if (!glowRaf) {
+                glowRaf = requestAnimationFrame(() => {
+                    glow.style.transform = `translate3d(calc(${glowX}px - 50%), calc(${glowY}px - 50%), 0)`;
+                    if (!glowVisible) {
+                        glow.style.opacity = '1';
+                        glowVisible = true;
+                    }
+                    glowRaf = 0;
+                });
+            }
+        }, { passive: true });
 
         // Hide when mouse leaves the window
         document.addEventListener('mouseleave', () => {
             glow.style.opacity = '0';
-        });
+            glowVisible = false;
+        }, { passive: true });
     }
 
     // Event Delegation for Transaction List (Edit/Delete) - Replaces inline onclick
@@ -203,7 +221,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const editBtn = e.target.closest('.edit-btn');
             if (editBtn) {
                 const d = editBtn.dataset;
-                window.editTransaction(d.id, d.amount, d.category, d.type, d.description, d.date);
+                window.editTransaction(d.id, d.amount, d.category, d.type, d.description, d.date, d.tags || '');
                 return;
             }
 
@@ -247,71 +265,152 @@ document.addEventListener('DOMContentLoaded', () => {
     // Chart instance
     let expenseChart = null;
 
-    // Helper: Parse string with dots/commas to number
-    function parseVND(str) {
-        if (!str) return 0;
-        let s = str.toString().toLowerCase().trim().replace(WHITESPACE_REGEX, '');
-        let multiplier = 1;
+    // Helper: Parse string with dots/commas and Vietnamese currency shorthands to number
+    // Supports: 1tr5 (1.500.000), 1tr25 (1.250.000), 1tr05 (1.050.000), 1tr200k (1.200.000),
+    // 1ty5 (1.500.000.000), 1k5 (1.500), 50k5 (50.500), 1.5tr, 1,5tr, 2lit5 (250.000),
+    // 1cu5 (1.500.000), 500d/500đ/500vnd (500 exact VND), etc.
+    const VND_UNIT_MULTIPLIERS = {
+        'tỷ': 1e9, 'ty': 1e9, 'b': 1e9,
+        'triệu': 1e6, 'trieu': 1e6, 'tr': 1e6, 'm': 1e6, 'củ': 1e6, 'cu': 1e6, 'chai': 1e6,
+        'lít': 1e5, 'lit': 1e5, 'xị': 1e5, 'xi': 1e5,
+        'nghìn': 1e3, 'nghin': 1e3, 'ngàn': 1e3, 'ngan': 1e3, 'ng': 1e3, 'k': 1e3,
+        'đồng': 1, 'dong': 1, 'vnd': 1, 'đ': 1, 'd': 1, '₫': 1
+    };
+    const VND_UNIT_PATTERN = '(?:triệu|trieu|nghìn|nghin|ngàn|ngan|đồng|dong|chai|vnd|lít|lit|tỷ|ty|tr|củ|cu|xị|xi|ng|k|m|b|đ|d|₫)';
+    const VND_HAS_UNIT_REGEX = new RegExp(VND_UNIT_PATTERN, 'i');
+    const VND_COMPOUND_PART_REGEX = new RegExp(`(\\d[\\d.,]*)(${VND_UNIT_PATTERN})?`, 'gi');
+    const VND_THOUSANDS_DOT_REGEX = /^\d{1,3}(\.\d{3})+$/;
+    const VND_THOUSANDS_COMMA_REGEX = /^\d{1,3}(,\d{3})+$/;
 
-        if (s.endsWith('tỷ')) {
-            multiplier = 1000000000;
-            s = s.slice(0, -2);
-        } else if (s.endsWith('triệu') || s.endsWith('tr') || s.endsWith('m')) {
-            if (s.endsWith('triệu')) s = s.slice(0, -5);
-            else if (s.endsWith('tr')) s = s.slice(0, -2);
-            else s = s.slice(0, -1);
-            multiplier = 1000000;
-        } else if (s.endsWith('ngàn') || s.endsWith('nghìn') || s.endsWith('k')) {
-            if (s.endsWith('ngàn') || s.endsWith('nghìn')) s = s.slice(0, -4);
-            else s = s.slice(0, -1);
-            multiplier = 1000;
+    function parseLocalizedNumber(numStr) {
+        if (!numStr) return NaN;
+        const hasDot = numStr.includes('.');
+        const hasComma = numStr.includes(',');
+        let clean = numStr;
+
+        if (hasDot && hasComma) {
+            if (numStr.lastIndexOf(',') > numStr.lastIndexOf('.')) {
+                // Vietnamese format: 1.500,25
+                clean = numStr.replace(DOT_REGEX, '').replace(COMMA_REGEX, '.');
+            } else {
+                // US format: 1,500.25
+                clean = numStr.replace(COMMA_REGEX, '');
+            }
+        } else if (hasDot) {
+            if (VND_THOUSANDS_DOT_REGEX.test(numStr) || numStr.split('.').length > 2) {
+                clean = numStr.replace(DOT_REGEX, '');
+            }
+            // Otherwise keep single dot as decimal (e.g. 1.5tr, 2.5k, 1.25tr)
+        } else if (hasComma) {
+            if (VND_THOUSANDS_COMMA_REGEX.test(numStr) || numStr.split(',').length > 2) {
+                clean = numStr.replace(COMMA_REGEX, '');
+            } else {
+                clean = numStr.replace(COMMA_REGEX, '.');
+            }
         }
 
-        // Replace dots (thousands separators in VN) with nothing
-        // Replace comma (decimal separator in VN) with dot
-        let clean = s.replace(DOT_REGEX, '').replace(COMMA_REGEX, '.');
-        let val = parseFloat(clean);
-        return isNaN(val) ? 0 : val * multiplier;
+        return parseFloat(clean);
     }
 
-    // Matches a trailing shorthand multiplier (k = nghìn, m/tr = triệu, tỷ = tỷ)
-    const AMOUNT_SUFFIX_REGEX = /(tỷ|triệu|ngàn|nghìn|tr|k|m)$/;
-    const AMOUNT_OPERATOR_REGEX = /[+\-*/]/;
-    const AMOUNT_TOKEN_REGEX = /(\d[\d.,]*(?:tỷ|triệu|ngàn|nghìn|tr|k|m)?)|([+\-*/])/g;
+    function parseVND(str) {
+        if (!str && str !== 0) return 0;
+        const s = str.toString().toLowerCase().trim().replace(WHITESPACE_REGEX, '');
+        if (!s) return 0;
 
-    // Helper: Parse a single amount term, keeping the "plain number = nghìn" rule
+        const matches = Array.from(s.matchAll(VND_COMPOUND_PART_REGEX));
+        if (!matches.length) return 0;
+
+        // Ensure the entire token was validly matched (reject garbage like "abc" or "1abc2")
+        let consumed = 0;
+        for (const m of matches) {
+            if (m.index !== consumed) return 0;
+            consumed += m[0].length;
+        }
+        if (consumed !== s.length) return 0;
+
+        if (matches.length === 1 && !matches[0][2]) {
+            const val = parseLocalizedNumber(matches[0][1]);
+            return isNaN(val) ? 0 : val;
+        }
+
+        let total = 0;
+        let lastMultiplier = null;
+
+        for (const m of matches) {
+            const numStr = m[1];
+            const unit = m[2] ? m[2].toLowerCase() : null;
+
+            if (unit) {
+                const mult = VND_UNIT_MULTIPLIERS[unit];
+                const val = parseLocalizedNumber(numStr);
+                if (isNaN(val)) return 0;
+                total += val * mult;
+                lastMultiplier = mult;
+            } else if (lastMultiplier && lastMultiplier > 1) {
+                // Infix shorthand digits right after a unit:
+                // 1tr5 -> 1e6 + 0.5*1e6 = 1,500,000
+                // 1tr25 -> 1e6 + 0.25*1e6 = 1,250,000
+                // 1tr05 -> 1e6 + 0.05*1e6 = 1,050,000
+                // 1tr500 -> 1e6 + 0.500*1e6 = 1,500,000
+                // 1k5 -> 1e3 + 0.5*1e3 = 1,500
+                // 50k5 -> 50e3 + 0.5*1e3 = 50,500
+                const digits = numStr.replace(/[.,]/g, '');
+                const frac = parseFloat('0.' + digits);
+                if (!isNaN(frac)) {
+                    total += frac * lastMultiplier;
+                }
+                lastMultiplier = null;
+            } else {
+                const val = parseLocalizedNumber(numStr);
+                if (isNaN(val)) return 0;
+                total += val;
+            }
+        }
+
+        return Math.round(total * 100) / 100;
+    }
+
+    const AMOUNT_OPERATOR_REGEX = /[+\-*/()]/;
+    const AMOUNT_EXPR_TOKEN_REGEX = new RegExp(
+        `((?:\\d[\\d.,]*(?:${VND_UNIT_PATTERN})?)+)|([+\\-*/()])`,
+        'gi'
+    );
+
+    // Helper: Parse a single amount term, keeping the "plain number < 10000 = nghìn" rule
     function parseAmountTerm(token) {
         if (!token) return 0;
-        const hasSuffix = AMOUNT_SUFFIX_REGEX.test(token);
-        const hasSeparator = token.includes('.') || token.includes(',');
-        const value = parseVND(token);
-        if (hasSuffix || hasSeparator) return value;
-        return value < 10000 ? value * 1000 : value;
+        const s = token.toString().toLowerCase().trim().replace(WHITESPACE_REGEX, '');
+        if (!s) return 0;
+        const hasUnit = VND_HAS_UNIT_REGEX.test(s);
+        const hasSeparator = s.includes('.') || s.includes(',');
+        const value = parseVND(s);
+        if (hasUnit || hasSeparator) return value;
+        return value > 0 && value < 10000 ? value * 1000 : value;
     }
 
-    // Helper: Evaluate an amount expression such as "76+133", "1,5tr + 200k" or "100*3"
+    // Helper: Evaluate an amount expression such as "1tr5 + 200k", "76+133", "(50k+25k)*2"
     function evaluateAmountExpression(raw) {
         if (raw === null || raw === undefined) return 0;
 
         let expr = raw.toString().toLowerCase().trim().replace(WHITESPACE_REGEX, '');
         if (!expr) return 0;
 
-        // Accept "x"/"×"/"÷" as friendly aliases for * and /
-        expr = expr.replace(/[x×]/g, '*').replace(/[÷]/g, '/');
+        // Accept "×"/"÷" everywhere, and "x" as multiplication only when between operands
+        // (preserves Vietnamese unit "xị"/"xi" such as "2xị5")
+        expr = expr.replace(/×/g, '*').replace(/÷/g, '/');
+        expr = expr.replace(/(?<=\d|[a-zđ₫)])x(?=\d|\()/gi, '*');
 
-        // No operators -> behave exactly like the previous single-value parser
+        // No operators -> behave as single amount parser
         if (!AMOUNT_OPERATOR_REGEX.test(expr)) {
             return parseAmountTerm(expr);
         }
 
-        const rawTokens = expr.match(AMOUNT_TOKEN_REGEX);
+        const rawTokens = expr.match(AMOUNT_EXPR_TOKEN_REGEX);
         if (!rawTokens || rawTokens.join('') !== expr) {
-            // Malformed expression: fall back to the single-value parser
             return parseAmountTerm(expr);
         }
 
-        // Build a token list. A plain number that follows * or / is a raw factor
-        // ("200k*3" -> 200000 * 3) instead of yet another "nghìn" amount.
+        // Build token list. A plain number after * or / is a raw factor ("200k*3" -> 600.000).
         const tokens = [];
         let previousWasFactorOp = false;
         for (const rawToken of rawTokens) {
@@ -346,14 +445,27 @@ document.addEventListener('DOMContentLoaded', () => {
         let expectValue = true;
         for (const token of tokens) {
             if (token.type === 'op') {
+                if (token.value === '(') {
+                    operators.push('(');
+                    expectValue = true;
+                    continue;
+                }
+                if (token.value === ')') {
+                    while (operators.length && operators[operators.length - 1] !== '(') {
+                        if (!applyTop()) break;
+                    }
+                    if (operators[operators.length - 1] === '(') operators.pop();
+                    expectValue = false;
+                    continue;
+                }
                 if (expectValue) {
-                    // Leading or doubled operator (e.g. "100-30", "100+-30")
                     values.push(0);
                     operators.push(token.value);
                     expectValue = true;
                     continue;
                 }
                 while (operators.length &&
+                    operators[operators.length - 1] !== '(' &&
                     precedence[operators[operators.length - 1]] >= precedence[token.value]) {
                     if (!applyTop()) break;
                 }
@@ -366,47 +478,58 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         while (operators.length) {
+            if (operators[operators.length - 1] === '(') {
+                operators.pop();
+                continue;
+            }
             if (!applyTop()) break;
         }
 
         const total = values.length ? values[values.length - 1] : 0;
-        return isFinite(total) ? total : 0;
+        return isFinite(total) ? Math.round(total * 100) / 100 : 0;
     }
 
-    // Helper: Format number with dots (VN locale)
+    // Helper: Format number with dots (VN locale, using cached Intl.NumberFormat)
     function formatVND(num) {
         if (!num && num !== 0) return '';
-        // Use 'vi-VN' locale which uses dots for thousands
-        return Number(num).toLocaleString('vi-VN');
+        const n = Number(num);
+        return typeof VND_FORMATTER !== 'undefined' ? VND_FORMATTER.format(n) : n.toLocaleString('vi-VN');
     }
 
-    // Helper: Clean and process amount for storage (supports "76+133" style sums)
+    // Helper: Clean and process amount for storage (supports "1tr5 + 200k" style expressions)
     function getFullAmount(input) {
         if (!input) return 0;
         return evaluateAmountExpression(input.value);
     }
 
-    // Smart Input Logic: calculate sums, format on blur, revert on focus
+    // Smart Input Logic: calculate sums, live preview for all shorthands, format on blur, safe revert on focus
     function setupSmartInput(input, previewEl = null) {
         if (!input) return;
 
         input.addEventListener('focus', function () {
-            // Revert to an editable value without thousand separators
             const val = evaluateAmountExpression(this.value);
-            this.value = val !== 0 ? val.toString() : '';
-            if (previewEl) previewEl.textContent = '';
+            if (val === 0) {
+                this.value = '';
+            } else if (val < 10000) {
+                // Keep explicit "đ" unit so blurring a small exact VND amount (e.g. 1.500đ) never multiplies by 1000
+                this.value = `${val}đ`;
+            } else {
+                this.value = val.toString();
+            }
+            if (previewEl) {
+                previewEl.textContent = val > 0 ? `= ${formatVND(val)} ₫` : '';
+            }
         });
 
         input.addEventListener('input', function () {
-            // Live total for expressions like "76+133+45"
             if (!previewEl) return;
             const raw = this.value.trim();
-            if (AMOUNT_OPERATOR_REGEX.test(raw)) {
-                const total = evaluateAmountExpression(raw);
-                previewEl.textContent = total > 0 ? `= ${formatVND(total)} ₫` : '';
-            } else {
+            if (!raw) {
                 previewEl.textContent = '';
+                return;
             }
+            const total = evaluateAmountExpression(raw);
+            previewEl.textContent = total > 0 ? `= ${formatVND(total)} ₫` : '';
         });
 
         input.addEventListener('blur', function () {
@@ -574,13 +697,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let amountIndex = getFullAmount(EL.amount);
 
+        const txTagsInput = document.getElementById('tx-tags');
         const data = {
             amount: amountIndex,
             category: category,
             type: type,
             description: description,
             date: EL.form.querySelector('#date').value,
-            asset_id: assetId // New
+            asset_id: assetId,
+            tags: txTagsInput ? txTagsInput.value : ''
         };
 
         try {
@@ -851,28 +976,50 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderTransactionList(transactions, emptyHint = 'Thêm giao dịch bằng form bên trên để bắt đầu!') {
         if (!EL.transactionList) return;
 
-        const fragment = document.createDocumentFragment();
-        transactions.forEach(t => {
+        if (!transactions || transactions.length === 0) {
+            EL.transactionList.innerHTML = `
+                <div class="empty-state">
+                    <div class="empty-state-icon">📋</div>
+                    <div class="empty-state-text">Không có giao dịch nào</div>
+                    <div class="empty-state-hint">${emptyHint}</div>
+                </div>
+            `;
+            return;
+        }
+
+        const now = new Date();
+        const htmlParts = new Array(transactions.length);
+        for (let i = 0; i < transactions.length; i++) {
+            const t = transactions[i];
             const description = t.description ? escapeHtml(t.description) : '';
-            const li = document.createElement('li');
-            li.className = `transaction-item ${t.type}`;
-            li.innerHTML = `
-                <div class="info">
-                    <span class="category">${escapeHtml(t.category)}</span>
-                    <span class="date">${formatRelativeDate(t.date)}</span>
-                    ${description ? `<span class="tx-description">${description}</span>` : ''}
+            const safeCategory = escapeHtml(t.category);
+            const txTags = Array.isArray(t.tags) ? t.tags : [];
+            const tagsAttr = escapeHtml(txTags.join(', '));
+            const tagsHtml = txTags.length
+                ? `<div class="tx-tags">${txTags.map(tg => `<span class="tx-tag-pill">#${escapeHtml(tg)}</span>`).join('')}</div>`
+                : '';
+            htmlParts[i] = `<li class="transaction-item ${t.type}">
+                <div class="tx-left-wrap">
+                    <input type="checkbox" class="tx-select-cb" data-id="${t.id}" aria-label="Chọn giao dịch">
+                    <div class="info">
+                        <span class="category">${safeCategory}</span>
+                        <span class="date">${formatRelativeDate(t.date, now)}</span>
+                        ${description ? `<span class="tx-description">${description}</span>` : ''}
+                        ${tagsHtml}
+                    </div>
                 </div>
                 <div class="right-section">
                     <div class="amount">
-                        ${t.type === 'expense' ? '-' : '+'}${Number(t.amount || 0).toLocaleString('vi-VN')} ₫
+                        ${t.type === 'expense' ? '-' : '+'}${VND_FORMATTER.format(Number(t.amount || 0))} ₫
                     </div>
                     <div class="actions">
                         <button class="edit-btn"
                             data-id="${t.id}"
                             data-amount="${t.amount}"
-                            data-category="${escapeHtml(t.category)}"
+                            data-category="${safeCategory}"
                             data-type="${t.type}"
                             data-description="${description}"
+                            data-tags="${tagsAttr}"
                             data-date="${t.date}">
                             <i class="fas fa-edit"></i> Edit
                         </button>
@@ -881,50 +1028,49 @@ document.addEventListener('DOMContentLoaded', () => {
                         </button>
                     </div>
                 </div>
-            `;
-            fragment.appendChild(li);
-        });
-
-        EL.transactionList.innerHTML = '';
-        if (fragment.children.length === 0) {
-            EL.transactionList.innerHTML = `
-                <div class="empty-state">
-                    <div class="empty-state-icon">📋</div>
-                    <div class="empty-state-text">Không có giao dịch nào</div>
-                    <div class="empty-state-hint">${emptyHint}</div>
-                </div>
-            `;
-        } else {
-            EL.transactionList.appendChild(fragment);
+            </li>`;
         }
+        EL.transactionList.innerHTML = htmlParts.join('');
     }
 
     // ========== MAIN DATA FETCHING ==========
+    let dataFetchController = null;
     async function fetchData(month = null) {
         // If no month provided, use current month as default
         const currentMonth = new Date().toISOString().substring(0, 7);
         const effectiveMonth = month || currentMonth;
+        lastLocalRefreshAt = Date.now();
 
-        console.log(`Fetching data for month: ${effectiveMonth}...`);
+        // Cancel any stale in-flight dashboard request
+        if (dataFetchController) dataFetchController.abort();
+        dataFetchController = new AbortController();
+        const { signal } = dataFetchController;
+
+        // Kick off independent dashboard requests in parallel instead of sequentially
+        fetchAssets(effectiveMonth);
+        if (typeof fetchBudgetStatus === 'function') {
+            fetchBudgetStatus(effectiveMonth);
+        }
+        if (filterState.active) {
+            applyFilters();
+        }
+
         try {
             const url = `/api/data?month=${effectiveMonth}`;
-            const response = await fetch(url);
+            const response = await fetch(url, { signal });
             const data = await response.json();
 
             if (!data) return;
 
-            // Fetch assets for the selected month
-            fetchAssets(effectiveMonth);
-
             // Update balance
             if (EL.balanceAmount) {
-                EL.balanceAmount.textContent = `${(data.balance || 0).toLocaleString('vi-VN')} ₫`;
+                EL.balanceAmount.textContent = `${VND_FORMATTER.format(data.balance || 0)} ₫`;
             }
 
             // Update All-Time Stats in Sidebar
             if (data.all_time) {
-                if (EL.totalIncomeStat) EL.totalIncomeStat.textContent = `${Number(data.all_time.income || 0).toLocaleString('vi-VN')} ₫`;
-                if (EL.totalExpenseStat) EL.totalExpenseStat.textContent = `${Number(data.all_time.expense || 0).toLocaleString('vi-VN')} ₫`;
+                if (EL.totalIncomeStat) EL.totalIncomeStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.income || 0))} ₫`;
+                if (EL.totalExpenseStat) EL.totalExpenseStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.expense || 0))} ₫`;
             }
 
             // Update Stats in Sidebar (Selected Month)
@@ -933,41 +1079,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 // Process data for Chart
                 const chartData = {};
-                data.transactions.forEach(t => {
+                for (let i = 0; i < data.transactions.length; i++) {
+                    const t = data.transactions[i];
                     const amount = Number(t.amount || 0);
                     if (chartData[t.category]) {
                         chartData[t.category].amount += amount;
                     } else {
                         chartData[t.category] = { amount: amount, type: t.type };
                     }
-                });
+                }
                 updateChart(chartData);
 
-                // The visible list is driven by the smart filter module so the rows
-                // always match the active filters (see applyFilters below)
+                // Only render directly when the smart filter module is inactive
                 if (!filterState.active) {
                     renderTransactionList(data.transactions);
-                } else {
-                    applyFilters();
                 }
             }
-
 
             // The month list rides along with the payload, so booting needs no extra request
             populateMonthOptions(data.available_months, EL.monthSelector ? EL.monthSelector.value : effectiveMonth);
 
             // Keep the Excel export in sync with the visible month
-            if (EL.exportLink) {
+            if (EL.exportLink && !filterState.active) {
                 EL.exportLink.href = `/export?month=${effectiveMonth}`;
             }
-            // Refresh budget status
-            if (typeof fetchBudgetStatus === 'function') {
-                fetchBudgetStatus(effectiveMonth);
-            }
+            window.dispatchEvent(new CustomEvent('mt:data-refreshed', { detail: { month: effectiveMonth } }));
         } catch (error) {
+            if (error.name === 'AbortError') return;
             console.error('Error in fetchData:', error);
         }
     }
+    window.mtRefreshData = () => {
+        const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
+        return fetchData(selectedMonth);
+    };
 
     // ========== MONTH SELECTOR HELPERS ==========
     let renderedMonthsKey = '';
@@ -1079,6 +1224,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const keyword = EL.filterKeyword ? EL.filterKeyword.value.trim() : '';
         if (keyword) params.set('q', keyword);
 
+        const filterTagEl = document.getElementById('filter-tag');
+        if (filterTagEl && filterTagEl.value) params.set('tag', filterTagEl.value);
+
         params.set('sort', (EL.filterSort && EL.filterSort.value) || 'date_desc');
         params.set('limit', '500');
         return params;
@@ -1110,11 +1258,16 @@ document.addEventListener('DOMContentLoaded', () => {
         EL.exportLink.dataset.range = describeFilterParams(params);
     }
 
+    let filterFetchController = null;
     async function applyFilters() {
         if (!EL.transactionList) return;
         const params = buildFilterParams();
+        if (filterFetchController) filterFetchController.abort();
+        filterFetchController = new AbortController();
         try {
-            const response = await fetch(`/api/transactions/filter?${params.toString()}`);
+            const response = await fetch(`/api/transactions/filter?${params.toString()}`, {
+                signal: filterFetchController.signal
+            });
             const data = await response.json();
             if (!data.success) throw new Error(data.error || 'Không lọc được dữ liệu');
 
@@ -1127,6 +1280,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 EL.filterAutoHint.textContent = `Tự động lọc · ${SORT_LABELS[params.get('sort')] || ''}`;
             }
         } catch (error) {
+            if (error.name === 'AbortError') return;
             console.error('Filter error:', error);
             showToast('Lỗi lọc giao dịch: ' + error.message, 'error');
         }
@@ -1172,16 +1326,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function initFilterCategoryOptions() {
         if (!EL.filterCategory || !EL.category) return;
-        const values = [...new Set(Array.from(EL.category.options)
-            .filter(opt => opt.value)
-            .map(opt => opt.value))].sort();
+        const seen = new Set();
+        const items = [];
+        Array.from(EL.category.options).forEach(opt => {
+            if (opt.value && !seen.has(opt.value)) {
+                seen.add(opt.value);
+                items.push({ value: opt.value, label: opt.textContent.trim() || opt.value });
+            }
+        });
 
         const current = EL.filterCategory.value;
         EL.filterCategory.innerHTML = '<option value="">Tất cả danh mục</option>';
-        values.forEach(value => {
+        items.forEach(({ value, label }) => {
             const option = document.createElement('option');
             option.value = value;
-            option.textContent = value;
+            option.textContent = label;
             EL.filterCategory.appendChild(option);
         });
         EL.filterCategory.value = current;
@@ -1261,6 +1420,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (EL.filterMax) EL.filterMax.value = '';
         if (EL.filterKeyword) EL.filterKeyword.value = '';
         if (EL.filterSort) EL.filterSort.value = 'date_desc';
+        const filterTagEl = document.getElementById('filter-tag');
+        if (filterTagEl) filterTagEl.value = '';
         applyPeriod('this_month');
     });
 
@@ -1277,7 +1438,7 @@ document.addEventListener('DOMContentLoaded', () => {
         showToast(`Đang xuất ${count} giao dịch · ${EL.exportLink.dataset.range || ''}`, 'info');
     });
 
-    [EL.filterType, EL.filterCategory, EL.filterSort].forEach(control => {
+    [EL.filterType, EL.filterCategory, EL.filterSort, document.getElementById('filter-tag')].forEach(control => {
         control?.addEventListener('change', () => applyFilters());
     });
 
@@ -1455,7 +1616,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
 
-    window.editTransaction = (id, amount, category, type, description, date) => {
+    window.editTransaction = (id, amount, category, type, description, date, tags = '') => {
         if (EL.editId) EL.editId.value = id;
 
         // Display as Formatted Full Value (e.g. 1.000). 
@@ -1465,6 +1626,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (EL.editCategory) EL.editCategory.value = category;
         if (EL.editType) EL.editType.value = type;
         if (EL.editDescription) EL.editDescription.value = description;
+        const editTagsEl = document.getElementById('edit-tags');
+        if (editTagsEl) editTagsEl.value = tags || '';
 
         // Preserve date
         if (date && EL.editDate) {
@@ -1493,12 +1656,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let amount = getFullAmount(EL.editAmount);
 
+        const editTagsEl = document.getElementById('edit-tags');
         const data = {
             amount: amount,
             category: EL.editCategory.value,
             type: EL.editType.value,
             description: EL.editDescription.value,
-            date: EL.editDate.value
+            date: EL.editDate.value,
+            tags: editTagsEl ? editTagsEl.value : ''
         };
 
         try {
@@ -2646,8 +2811,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (response.ok) {
                 closeWithdrawalModal();
                 showToast('Đã rút tiền thành công', 'success');
-                fetchAssets();
-                fetchData(); // Refresh transactions and balance
+                const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
+                fetchData(selectedMonth); // Refreshes assets, transactions, budgets and balance
             } else {
                 const err = await response.json();
                 showToast(err.error || 'Rút tiền thất bại', 'error');

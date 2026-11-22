@@ -39,35 +39,47 @@
 
             <!-- Summary Cards -->
             <div
-                style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1.5rem; margin-bottom: 2rem;">
+                style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1.25rem; margin-bottom: 2rem;">
                 <div class="summary-card"
-                    style="background: white; padding: 1.5rem; border-radius: 1.25rem; color: var(--text-primary); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); border: 1px solid var(--glass-border);">
+                    style="background: white; padding: 1.25rem; border-radius: 1.25rem; color: var(--text-primary); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); border: 1px solid var(--glass-border);">
                     <div
-                        style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 0.5rem; font-weight: 500;">
+                        style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 0.4rem; font-weight: 500;">
                         Total Income</div>
-                    <div id="total-income" style="font-size: 2rem; font-weight: 700; color: var(--income);">0 ₫</div>
+                    <div id="total-income" style="font-size: 1.65rem; font-weight: 700; color: var(--income);">0 ₫</div>
+                    <div id="income-mom" style="font-size: 0.78rem; color: #6b7280; margin-top: 0.25rem;"></div>
                 </div>
                 <div class="summary-card"
-                    style="background: white; padding: 1.5rem; border-radius: 1.25rem; color: var(--text-primary); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); border: 1px solid var(--glass-border);">
+                    style="background: white; padding: 1.25rem; border-radius: 1.25rem; color: var(--text-primary); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); border: 1px solid var(--glass-border);">
                     <div
-                        style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 0.5rem; font-weight: 500;">
+                        style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 0.4rem; font-weight: 500;">
                         Total Expense</div>
-                    <div id="total-expense" style="font-size: 2rem; font-weight: 700; color: var(--expense);">0 ₫</div>
+                    <div id="total-expense" style="font-size: 1.65rem; font-weight: 700; color: var(--expense);">0 ₫</div>
+                    <div id="expense-mom" style="font-size: 0.78rem; color: #6b7280; margin-top: 0.25rem;"></div>
                 </div>
                 <div class="summary-card"
-                    style="background: var(--primary); padding: 1.5rem; border-radius: 1.25rem; color: white; box-shadow: 0 10px 20px rgba(0, 0, 0, 0.1);">
-                    <div style="font-size: 0.875rem; opacity: 0.8; margin-bottom: 0.5rem; font-weight: 500;">Net Savings
+                    style="background: var(--primary); padding: 1.25rem; border-radius: 1.25rem; color: white; box-shadow: 0 10px 20px rgba(0, 0, 0, 0.1);">
+                    <div style="font-size: 0.875rem; opacity: 0.85; margin-bottom: 0.4rem; font-weight: 500;">Net Savings
                     </div>
-                    <div id="net-savings" style="font-size: 2rem; font-weight: 700;">0 ₫</div>
+                    <div id="net-savings" style="font-size: 1.65rem; font-weight: 700;">0 ₫</div>
+                    <div id="net-mom" style="font-size: 0.78rem; opacity: 0.85; margin-top: 0.25rem;"></div>
                 </div>
                 <div class="summary-card"
-                    style="background: white; padding: 1.5rem; border-radius: 1.25rem; color: var(--text-primary); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); border: 1px solid var(--glass-border);">
-                    <div
-                        style="font-size: 0.875rem; color: var(--text-secondary); margin-bottom: 0.5rem; font-weight: 500;">
-                        Transactions</div>
-                    <div id="transaction-count" style="font-size: 2rem; font-weight: 700;">0</div>
+                    style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); padding: 1.25rem; border-radius: 1.25rem; color: white; box-shadow: 0 10px 20px rgba(16, 185, 129, 0.2);">
+                    <div style="font-size: 0.875rem; opacity: 0.9; margin-bottom: 0.4rem; font-weight: 500;">Savings Rate
+                    </div>
+                    <div id="savings-rate" style="font-size: 1.65rem; font-weight: 700;">0%</div>
+                    <div id="transaction-count-sub" style="font-size: 0.78rem; opacity: 0.85; margin-top: 0.25rem;">0 giao dịch</div>
                 </div>
             </div>
+
+            <!-- 6-Month Cash Flow Chart -->
+            <section
+                style="background: white; padding: 1.5rem; border-radius: 1rem; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05); margin-bottom: 1.5rem;">
+                <h3 style="margin-bottom: 1rem;">💸 6-Month Cash Flow (Income vs. Expense vs. Net)</h3>
+                <div style="position: relative; height: 280px;">
+                    <canvas id="cashFlowChart"></canvas>
+                </div>
+            </section>
 
             <!-- Charts -->
             <div
@@ -123,6 +135,13 @@
         });
 
         let categoryChart = null;
+        let cashFlowChart = null;
+
+        function fmtMom(pct, prevMonth) {
+            if (pct === null || pct === undefined) return `vs ${prevMonth}: —`;
+            const arrow = pct >= 0 ? '▲' : '▼';
+            return `${arrow} ${Math.abs(pct)}% vs ${prevMonth}`;
+        }
 
         // Load Report
         async function loadReport() {
@@ -145,7 +164,19 @@
                 document.getElementById('total-income').textContent = formatVND(data.summary.income) + ' ₫';
                 document.getElementById('total-expense').textContent = formatVND(data.summary.expense) + ' ₫';
                 document.getElementById('net-savings').textContent = formatVND(data.summary.net) + ' ₫';
-                document.getElementById('transaction-count').textContent = data.summary.count;
+                document.getElementById('savings-rate').textContent = (data.summary.savings_rate ?? 0) + '%';
+                document.getElementById('transaction-count-sub').textContent = `${data.summary.count} giao dịch`;
+
+                if (data.comparison) {
+                    const c = data.comparison;
+                    document.getElementById('income-mom').textContent = fmtMom(c.income_change_pct, c.previous_month);
+                    document.getElementById('expense-mom').textContent = fmtMom(c.expense_change_pct, c.previous_month);
+                    const netSign = c.net_change >= 0 ? '+' : '';
+                    document.getElementById('net-mom').textContent = `${netSign}${formatVND(c.net_change)} ₫ vs ${c.previous_month}`;
+                }
+
+                // Update 6-month Cash Flow chart
+                updateCashFlowChart(data.cash_flow || []);
 
                 // Update category chart
                 updateCategoryChart(data.spending_by_category);
@@ -159,6 +190,44 @@
             } catch (error) {
                 console.error('Error loading report:', error);
                 alert('Failed to load report');
+            }
+        }
+
+        function updateCashFlowChart(series) {
+            const canvas = document.getElementById('cashFlowChart');
+            if (!canvas) return;
+            const labels = series.map(s => s.month);
+            const incomes = series.map(s => s.income);
+            const expenses = series.map(s => s.expense);
+            const nets = series.map(s => s.net);
+
+            const datasets = [
+                { type: 'bar', label: 'Income', data: incomes, backgroundColor: 'rgba(16, 185, 129, 0.75)', borderRadius: 6 },
+                { type: 'bar', label: 'Expense', data: expenses, backgroundColor: 'rgba(239, 68, 68, 0.75)', borderRadius: 6 },
+                { type: 'line', label: 'Net Savings', data: nets, borderColor: '#6366f1', backgroundColor: '#6366f1', borderWidth: 2.5, tension: 0.35, pointRadius: 4 }
+            ];
+
+            if (cashFlowChart) {
+                cashFlowChart.data.labels = labels;
+                cashFlowChart.data.datasets = datasets;
+                cashFlowChart.update();
+            } else {
+                cashFlowChart = new Chart(canvas.getContext('2d'), {
+                    data: { labels, datasets },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        interaction: { mode: 'index', intersect: false },
+                        plugins: {
+                            legend: { position: 'bottom' },
+                            tooltip: {
+                                callbacks: {
+                                    label: (ctx) => `${ctx.dataset.label}: ${formatVND(ctx.parsed.y)} ₫`
+                                }
+                            }
+                        }
+                    }
+                });
             }
         }
 

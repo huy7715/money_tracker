@@ -1,15 +1,22 @@
-from flask import Flask, render_template, request, jsonify, Response
+from flask import Flask, render_template, request, jsonify, Response, send_file
 from flask_socketio import SocketIO, emit
 import csv
+import gzip
 import io
 from money_tracker.backend.manager import FinanceManager
 from money_tracker.backend.security import VaultSecurityError
+from money_tracker.backend import ai_client
 import os
 import subprocess
 import json
 from datetime import datetime
 import sys
 import threading
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # optional: real environment variables still work without it
+    load_dotenv = None
 
 app = Flask(__name__)
 socketio = SocketIO(app, cors_allowed_origins="*")
@@ -24,7 +31,7 @@ _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 def _asset_version():
     """Cache-busting token for CSS/JS, derived from the newest file modification time"""
     latest = 0.0
-    for relative in ('css/style.css', 'js/script.js'):
+    for relative in ('css/style.css', 'js/script.js', 'js/features.js'):
         try:
             latest = max(latest, os.path.getmtime(os.path.join(_STATIC_DIR, relative)))
         except OSError:
@@ -38,11 +45,38 @@ def inject_asset_version():
     return {'asset_version': _asset_version()}
 
 
+_COMPRESSIBLE_MIMETYPES = (
+    'application/json',
+    'application/javascript',
+    'text/javascript',
+    'text/html',
+    'text/css',
+    'text/plain',
+    'image/svg+xml',
+)
+
+
 @app.after_request
-def cache_static_assets(response):
-    """Let the browser cache CSS/JS so reloads are instant (skipped while debugging)"""
+def optimize_response(response):
+    """Add static cache headers and gzip-compress compressible responses."""
     if not app.debug and request.path.startswith('/static/'):
         response.headers['Cache-Control'] = 'public, max-age=86400'
+
+    if (
+        response.status_code == 200
+        and not response.direct_passthrough
+        and 'Content-Encoding' not in response.headers
+        and 'gzip' in (request.headers.get('Accept-Encoding') or '').lower()
+        and response.mimetype in _COMPRESSIBLE_MIMETYPES
+    ):
+        body = response.get_data()
+        if len(body) >= 1024:
+            compressed = gzip.compress(body, compresslevel=6)
+            if len(compressed) < len(body):
+                response.set_data(compressed)
+                response.headers['Content-Encoding'] = 'gzip'
+                response.headers['Content-Length'] = str(len(compressed))
+                response.vary.add('Accept-Encoding')
     return response
 
 # Determine database path: works for both dev (.py) and frozen (.exe)
@@ -52,6 +86,11 @@ if getattr(sys, 'frozen', False):
 else:
     # Running as .py script — DB sits at project root
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Load API keys / secrets (FREEGG_API_KEY, VAULT_ENCRYPTION_KEY, ...) from .env
+if load_dotenv is not None:
+    for _env_dir in (root_dir, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
+        load_dotenv(os.path.join(_env_dir, '.env'))
 
 manager = FinanceManager(db_path=os.path.join(root_dir, 'money_tracker.db'))
 
@@ -80,11 +119,9 @@ def index():
     # Auto-process recurring savings (cached to run only once per day)
     check_and_process_contributions()
 
-    # Calculate monthly net income
-    balance = manager.get_balance(current_month)
-    
-    # User request: Chart and List should also show only specific month usage
+    # Fetch transactions once and derive monthly net balance in memory
     transactions = manager.get_recent_transactions(current_month)
+    balance = sum(t.amount if t.type == 'income' else -t.amount for t in transactions)
     
     return render_template('index.html', balance=balance, transactions=transactions)
 
@@ -113,10 +150,8 @@ def add_transaction():
         if tx_type not in ['income', 'expense']:
             return jsonify({'success': False, 'error': 'Loại phải là "income" hoặc "expense"'}), 400
         
-        # Validate category
-        valid_categories = ['Food', 'Rent', 'Utilities', 'Transport', 'Groceries', 'Shopping', 
-                          'Entertainment', 'Travel', 'Health', 'Salary', 'Bonus', 'Investment', 
-                          'Other Income', 'Other', 'Savings']
+        # Validate category dynamically against database categories
+        valid_categories = manager.storage.get_valid_category_names()
         category = data['category']
         if category not in valid_categories:
             return jsonify({'success': False, 'error': f'Danh mục không hợp lệ: {category}'}), 400
@@ -130,6 +165,14 @@ def add_transaction():
                 return jsonify({'success': False, 'error': 'Mã tài sản không hợp lệ'}), 400
         else:
             asset_id = None
+
+        raw_tags = data.get('tags')
+        if isinstance(raw_tags, str):
+            tags = [t.strip() for t in raw_tags.split(',') if t.strip()]
+        elif isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            tags = None
         
         manager.add_transaction(
             amount=amount,
@@ -137,7 +180,8 @@ def add_transaction():
             type=tx_type,
             description=data.get('description', ''),
             date=data.get('date'),
-            asset_id=asset_id
+            asset_id=asset_id,
+            tags=tags
         )
         socketio.emit('data_updated', {'type': 'transaction', 'action': 'add'})
         return jsonify({'success': True}), 201
@@ -182,13 +226,21 @@ def update_transaction(transaction_id):
         if tx_type not in ['income', 'expense']:
             return jsonify({'success': False, 'error': 'Loại phải là "income" hoặc "expense"'}), 400
         
-        # Validate category
-        valid_categories = ['Food', 'Rent', 'Utilities', 'Transport', 'Groceries', 'Shopping', 
-                          'Entertainment', 'Travel', 'Health', 'Salary', 'Bonus', 'Investment', 
-                          'Other Income', 'Other', 'Savings']
+        # Validate category dynamically against database categories
+        valid_categories = manager.storage.get_valid_category_names()
         category = data['category']
         if category not in valid_categories:
             return jsonify({'success': False, 'error': f'Danh mục không hợp lệ: {category}'}), 400
+
+        raw_tags = data.get('tags')
+        if raw_tags is None:
+            tags = None
+        elif isinstance(raw_tags, str):
+            tags = [t.strip() for t in raw_tags.split(',') if t.strip()]
+        elif isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            tags = None
         
         manager.update_transaction(
             transaction_id=transaction_id,
@@ -196,7 +248,8 @@ def update_transaction(transaction_id):
             category=category,
             type=tx_type,
             description=data.get('description', ''),
-            date=data['date']
+            date=data['date'],
+            tags=tags
         )
         socketio.emit('data_updated', {'type': 'transaction', 'action': 'update'})
         return jsonify({'success': True})
@@ -219,9 +272,9 @@ def get_data():
     # Auto-process recurring savings (cached to run only once per day)
     check_and_process_contributions()
     
-    # Return data for selected month (plus the month list, so the page needs one less request)
-    balance = manager.get_balance(effective_month)
+    # Fetch month transactions once and compute balance in memory (avoids extra DB query)
     transactions = manager.get_recent_transactions(effective_month)
+    balance = sum(t.amount if t.type == 'income' else -t.amount for t in transactions)
     all_time = manager.get_all_time_stats()
     return jsonify({
         'month': effective_month,
@@ -392,7 +445,8 @@ def _parse_transaction_filters():
         'category': request.args.get('category'),
         'min_amount': _parse_amount(request.args.get('min')),
         'max_amount': _parse_amount(request.args.get('max')),
-        'keyword': request.args.get('q') or None
+        'keyword': request.args.get('q') or None,
+        'tag': request.args.get('tag') or None
     }
 
 
@@ -446,20 +500,9 @@ def suggest_category():
         q = request.args.get('q', '')
         tx_type = request.args.get('type')
         
-        # Load user feedback from database for learning
-        user_feedback = {}
+        # Load aggregated user feedback from database in SQL
         try:
-            totals = {}
-            for row in manager.storage.get_category_feedback():
-                category = row.get('category')
-                if not category:
-                    continue
-                totals[category] = totals.get(category, 0) + int(row.get('acceptance') or 0)
-            # Collapse history into a single accepted (+1) / rejected (-1) signal per category
-            user_feedback = {
-                category: (1 if total > 0 else -1 if total < 0 else 0)
-                for category, total in totals.items()
-            }
+            user_feedback = manager.storage.get_category_feedback_summary()
         except Exception:
             user_feedback = {}
         
@@ -632,7 +675,8 @@ def handle_assets():
             last_updated_month=data.get('last_updated_month'),
             units=data.get('units', 0),
             purchase_price=data.get('purchase_price', 0),
-            current_nav=data.get('current_nav', 0)
+            current_nav=data.get('current_nav', 0),
+            classification=data.get('classification')
         )
         
         if not new_id:
@@ -678,7 +722,6 @@ def withdraw_asset():
         
         if success:
             socketio.emit('data_updated', {'type': 'asset', 'action': 'withdraw'})
-            socketio.emit('data_updated', {'type': 'transaction', 'action': 'add'})
             return jsonify({'success': True})
         return jsonify({'success': False, 'error': 'Withdrawal failed'}), 400
     except Exception as e:
@@ -708,7 +751,8 @@ def handle_asset_item(asset_id):
             last_updated_month=data.get('last_updated_month'),
             units=data.get('units', 0),
             purchase_price=data.get('purchase_price', 0),
-            current_nav=data.get('current_nav', 0)
+            current_nav=data.get('current_nav', 0),
+            classification=data.get('classification')
         )
         if success:
             socketio.emit('data_updated', {'type': 'asset', 'action': 'update'})
@@ -721,13 +765,13 @@ def handle_asset_item(asset_id):
 @app.route('/api/backup')
 def backup_database():
     try:
-        db_path = os.path.join(root_dir, 'money_tracker.db')
-        with open(db_path, 'rb') as f:
-            data = f.read()
-        return Response(
-            data,
+        manager.storage.checkpoint_wal()
+        db_path = manager.storage.db_path
+        return send_file(
+            db_path,
             mimetype="application/x-sqlite3",
-            headers={"Content-disposition": "attachment; filename=money_tracker_backup.db"}
+            as_attachment=True,
+            download_name="money_tracker_backup.db"
         )
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -901,6 +945,268 @@ def toggle_goal_completed(goal_id):
         return jsonify({'success': False, 'error': 'Không tìm thấy mục tiêu'}), 404
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+
+# ========== AI assistant (FreeGG Responses API) ==========
+AI_SYSTEM_PROMPT = (
+    'Bạn là trợ lý tài chính cá nhân trong ứng dụng Money Tracker. '
+    'Trả lời ngắn gọn (tối đa 5 câu), bằng tiếng Việt, đơn vị VND. '
+    'Nếu thiếu dữ liệu thì nói rõ là chưa đủ thông tin thay vì bịa số liệu.'
+)
+
+
+def _build_finance_context():
+    """Compact snapshot of the real numbers, only added when the client asks for it."""
+    month = datetime.now().strftime('%Y-%m')
+    stats = manager.get_all_time_stats() or {}
+    income = float(stats.get('income') or 0)
+    expense = float(stats.get('expense') or 0)
+    net_month = float(manager.get_balance(month) or 0)
+    return (
+        f"Hôm nay: {datetime.now().strftime('%Y-%m-%d')}. Tháng hiện tại: {month}. "
+        f"Chênh lệch thu - chi tháng này: {net_month:,.0f} VND. "
+        f"Tổng thu mọi thời kỳ: {income:,.0f} VND. Tổng chi mọi thời kỳ: {expense:,.0f} VND."
+    )
+
+
+@app.route('/api/ai/status')
+def ai_status():
+    """Report whether FREEGG_API_KEY is set (the key itself is masked)."""
+    info = ai_client.status()
+    info['ready'] = info['configured']
+    return jsonify(info)
+
+
+@app.route('/api/ai/chat', methods=['POST'])
+def ai_chat():
+    """Send a chat turn to FreeGG.
+
+    Body: {"prompt": "..."} or {"messages": [{"role": "user", "content": "..."}]}.
+    Optional: "model", "max_output_tokens", "temperature", "include_finance_context".
+    """
+    data = request.get_json(silent=True) or {}
+    prompt = (data.get('prompt') or data.get('message') or '').strip()
+    messages = data.get('messages')
+
+    if messages is None:
+        if not prompt:
+            return jsonify({'success': False, 'error': 'Thiếu nội dung tin nhắn'}), 400
+        messages = [{'role': 'user', 'content': prompt}]
+    elif not isinstance(messages, list):
+        return jsonify({'success': False, 'error': 'messages phải là một danh sách'}), 400
+
+    if data.get('include_finance_context') and messages:
+        context = AI_SYSTEM_PROMPT + ' ' + _build_finance_context()
+        messages = [{'role': 'system', 'content': context}] + list(messages)
+
+    try:
+        result = ai_client.create_response(
+            messages=messages,
+            model=data.get('model') or None,
+            max_output_tokens=data.get('max_output_tokens'),
+            temperature=data.get('temperature')
+        )
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except ai_client.AiClientError as e:
+        # 502: the upstream provider failed, the browser's request was fine
+        return jsonify(e.to_dict()), 502
+
+    return jsonify({
+        'success': True,
+        'reply': result['text'],
+        'model': result['model'],
+        'usage': result['usage']
+    })
+
+
+# ========== Net Worth, Categories, Tags, Rules, Bulk & CSV Import ==========
+@app.route('/api/net-worth-history')
+def get_net_worth_history():
+    try:
+        months = request.args.get('months', 12, type=int) or 12
+        return jsonify({'success': True, **manager.get_net_worth_history(months=months)})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/categories', methods=['GET', 'POST'])
+def handle_categories():
+    if request.method == 'GET':
+        try:
+            return jsonify({'success': True, 'categories': manager.storage.get_categories()})
+        except Exception as e:
+            return jsonify({'success': False, 'error': str(e)}), 500
+
+    data = request.get_json(silent=True) or {}
+    try:
+        cat_id = manager.storage.add_category(
+            name=data.get('name'),
+            tx_type=data.get('type', 'expense'),
+            icon=data.get('icon', '📦'),
+            color=data.get('color', '#6366f1')
+        )
+        socketio.emit('data_updated', {'type': 'category', 'action': 'add'})
+        return jsonify({'success': True, 'id': cat_id}), 201
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/categories/<int:category_id>', methods=['PUT', 'DELETE'])
+def handle_category_item(category_id):
+    if request.method == 'DELETE':
+        try:
+            ok = manager.storage.delete_category(category_id)
+            if not ok:
+                return jsonify({'success': False, 'error': 'Không tìm thấy danh mục'}), 404
+            socketio.emit('data_updated', {'type': 'category', 'action': 'delete'})
+            return jsonify({'success': True})
+        except ValueError as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
+        except Exception as e:
+            return jsonify({'success': False, 'error': str(e)}), 500
+
+    data = request.get_json(silent=True) or {}
+    try:
+        ok = manager.storage.update_category(
+            category_id,
+            name=data.get('name'),
+            tx_type=data.get('type'),
+            icon=data.get('icon'),
+            color=data.get('color')
+        )
+        if not ok:
+            return jsonify({'success': False, 'error': 'Không tìm thấy danh mục'}), 404
+        socketio.emit('data_updated', {'type': 'category', 'action': 'update'})
+        return jsonify({'success': True})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/tags', methods=['GET'])
+def get_tags():
+    try:
+        return jsonify({'success': True, 'tags': manager.storage.get_tags()})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/rules', methods=['GET', 'POST'])
+def handle_rules():
+    if request.method == 'GET':
+        try:
+            return jsonify({'success': True, 'rules': manager.storage.get_rules()})
+        except Exception as e:
+            return jsonify({'success': False, 'error': str(e)}), 500
+
+    data = request.get_json(silent=True) or {}
+    try:
+        rule_id = manager.storage.add_rule(
+            pattern=data.get('pattern'),
+            set_category=data.get('set_category'),
+            match_type=data.get('match_type', 'contains'),
+            tx_type=data.get('tx_type') or None,
+            add_tag=data.get('add_tag') or None,
+            priority=data.get('priority', 10)
+        )
+        return jsonify({'success': True, 'id': rule_id}), 201
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/rules/<int:rule_id>', methods=['DELETE'])
+def delete_rule(rule_id):
+    try:
+        ok = manager.storage.delete_rule(rule_id)
+        if not ok:
+            return jsonify({'success': False, 'error': 'Không tìm thấy luật'}), 404
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/rules/<int:rule_id>/toggle', methods=['PATCH'])
+def toggle_rule(rule_id):
+    try:
+        state = manager.storage.toggle_rule(rule_id)
+        if state is None:
+            return jsonify({'success': False, 'error': 'Không tìm thấy luật'}), 404
+        return jsonify({'success': True, 'enabled': state})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/rules/apply', methods=['POST'])
+def apply_rules():
+    try:
+        result = manager.apply_rules_to_history()
+        socketio.emit('data_updated', {'type': 'transaction', 'action': 'bulk'})
+        return jsonify({'success': True, **result})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/transactions/bulk', methods=['POST'])
+def bulk_transactions():
+    data = request.get_json(silent=True) or {}
+    action = data.get('action')
+    ids = data.get('ids') or []
+    if not ids:
+        return jsonify({'success': False, 'error': 'Chưa chọn giao dịch nào'}), 400
+    try:
+        if action == 'delete':
+            result = manager.bulk_delete_transactions(ids)
+        elif action == 'update':
+            category = data.get('category') or None
+            if category and category not in manager.storage.get_valid_category_names():
+                return jsonify({'success': False, 'error': f'Danh mục không hợp lệ: {category}'}), 400
+            result = manager.bulk_update_transactions(ids, category=category, add_tag=data.get('add_tag') or None)
+        else:
+            return jsonify({'success': False, 'error': 'Hành động không hợp lệ'}), 400
+        socketio.emit('data_updated', {'type': 'transaction', 'action': 'bulk'})
+        return jsonify({'success': True, **result})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/import/preview', methods=['POST'])
+def import_preview():
+    data = request.get_json(silent=True) or {}
+    csv_text = data.get('csv_text') or ''
+    mapping = data.get('mapping') or None
+    try:
+        result = manager.preview_csv_import(csv_text, mapping=mapping)
+        return jsonify({'success': True, **result})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/import/commit', methods=['POST'])
+def import_commit():
+    data = request.get_json(silent=True) or {}
+    rows = data.get('rows') or []
+    asset_id = data.get('asset_id')
+    if asset_id in ('', None):
+        asset_id = None
+    else:
+        try:
+            asset_id = int(asset_id)
+        except (TypeError, ValueError):
+            asset_id = None
+    try:
+        result = manager.commit_csv_import(rows, asset_id=asset_id)
+        socketio.emit('data_updated', {'type': 'transaction', 'action': 'import'})
+        return jsonify({'success': True, **result}), 201
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=True)

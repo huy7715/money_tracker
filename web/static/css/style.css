@@ -2465,3 +2465,365 @@ button:active {
     background: rgba(79, 70, 229, 0.16);
     border-color: var(--primary);
 }
+
+
+/* ========== Pro Features: Net Worth, Tags, Bulk Bar, Rules & CSV Modals ========== */
+.net-worth-section {
+    background: var(--glass-bg, rgba(255, 255, 255, 0.85));
+    backdrop-filter: blur(12px);
+    border-radius: 1.25rem;
+    padding: 1.25rem 1.5rem;
+    margin-bottom: 1.5rem;
+    border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.4));
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+
+.nw-kpis {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.75rem;
+}
+
+.nw-kpi {
+    background: rgba(255, 255, 255, 0.7);
+    border: 1px solid #e5e7eb;
+    border-radius: 0.85rem;
+    padding: 0.75rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.nw-kpi-main {
+    background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+    color: white;
+    border: none;
+}
+
+.nw-kpi-main .nw-kpi-label {
+    color: rgba(255, 255, 255, 0.85);
+}
+
+.nw-kpi-label {
+    font-size: 0.78rem;
+    color: #6b7280;
+    font-weight: 500;
+}
+
+.nw-kpi strong {
+    font-size: 1.1rem;
+    font-weight: 700;
+}
+
+.tx-left-wrap {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+}
+
+.tx-select-cb {
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+    accent-color: #6366f1;
+    flex-shrink: 0;
+}
+
+.tx-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.25rem;
+}
+
+.tx-tag-pill {
+    font-size: 0.72rem;
+    background: rgba(99, 102, 241, 0.12);
+    color: #4f46e5;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    font-weight: 600;
+}
+
+.bulk-select-all-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #4b5563;
+    cursor: pointer;
+    margin-left: 0.5rem;
+}
+
+.bulk-action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
+    padding: 0.65rem 0.85rem;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    border-radius: 0.75rem;
+}
+
+.bulk-action-bar select,
+.bulk-action-bar input {
+    width: auto;
+    padding: 0.4rem 0.65rem;
+    font-size: 0.84rem;
+    border-radius: 0.5rem;
+    border: 1px solid #d1d5db;
+    background: white;
+}
+
+.bulk-count {
+    font-weight: 700;
+    color: #4338ca;
+    font-size: 0.85rem;
+    margin-right: 0.25rem;
+}
+
+.bulk-btn-apply,
+.bulk-btn-delete,
+.secondary-btn {
+    width: auto !important;
+    padding: 0.42rem 0.85rem !important;
+    font-size: 0.82rem !important;
+    border-radius: 0.5rem !important;
+    border: none;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.bulk-btn-apply { background: #4f46e5; color: white; }
+.bulk-btn-delete { background: #ef4444; color: white; }
+.secondary-btn { background: #e0e7ff; color: #3730a3; }
+
+.modal-tabs {
+    display: flex;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid #e5e7eb;
+    padding-bottom: 0.5rem;
+}
+
+.modal-tab {
+    width: auto !important;
+    background: transparent !important;
+    color: #4b5563 !important;
+    padding: 0.45rem 0.9rem !important;
+    border-radius: 0.5rem !important;
+    font-size: 0.88rem !important;
+    font-weight: 600;
+    border: 1px solid transparent !important;
+}
+
+.modal-tab.active {
+    background: #eef2ff !important;
+    color: #4f46e5 !important;
+    border-color: #c7d2fe !important;
+}
+
+.inline-form-grid {
+    display: grid;
+    grid-template-columns: 1fr 110px 52px 46px auto;
+    gap: 0.5rem;
+    align-items: center;
+    margin-bottom: 0.85rem;
+}
+
+.rule-form-grid {
+    display: grid;
+    grid-template-columns: 1fr 125px 140px 120px auto;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.manage-list {
+    max-height: 300px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.manage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.55rem 0.75rem;
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.6rem;
+    font-size: 0.88rem;
+}
+
+.manage-row.is-disabled { opacity: 0.55; }
+.manage-badge { padding: 0.2rem 0.6rem; border-radius: 999px; font-weight: 600; font-size: 0.84rem; }
+.manage-meta { font-size: 0.78rem; color: #6b7280; margin-left: auto; }
+
+.mini-del-btn,
+.mini-toggle-btn {
+    width: auto !important;
+    padding: 0.25rem 0.6rem !important;
+    font-size: 0.76rem !important;
+    border-radius: 0.4rem !important;
+    border: none;
+    cursor: pointer;
+}
+
+.mini-del-btn { background: #fee2e2 !important; color: #b91c1c !important; }
+.mini-toggle-btn { background: #e0e7ff !important; color: #3730a3 !important; }
+
+.csv-preview-wrap {
+    max-height: 300px;
+    overflow: auto;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.65rem;
+}
+
+.csv-preview-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+}
+
+.csv-preview-table th,
+.csv-preview-table td {
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid #f3f4f6;
+    text-align: left;
+}
+
+.csv-preview-table th {
+    background: #f9fafb;
+    position: sticky;
+    top: 0;
+}
+
+.csv-dup-row { background: #fef3c7; }
+.dup-badge { background: #f59e0b; color: white; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; }
+.ok-badge { background: #10b981; color: white; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; }
+
+@media (max-width: 720px) {
+    .nw-kpis { grid-template-columns: 1fr; }
+    .inline-form-grid, .rule-form-grid { grid-template-columns: 1fr; }
+}
+
+
+/* ========== Priority Layout: Quick Jump Nav & Compact 2-Column Add Transaction ========== */
+html {
+    scroll-behavior: smooth;
+}
+
+.quick-jump-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin-top: 0.85rem;
+}
+
+.quick-jump-nav a {
+    text-decoration: none;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #374151;
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(229, 231, 235, 0.9);
+    padding: 0.35rem 0.75rem;
+    border-radius: 999px;
+    transition: all 0.18s ease;
+}
+
+.quick-jump-nav a:hover {
+    background: var(--primary, #6366f1);
+    color: white;
+    border-color: transparent;
+    transform: translateY(-1px);
+}
+
+.tx-form-compact .tx-form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem 1rem;
+    align-items: start;
+}
+
+.tx-form-compact .form-group {
+    margin-bottom: 0;
+}
+
+.tx-form-compact .tx-form-submit button {
+    height: 44px;
+    margin-top: 0;
+}
+
+@media (max-width: 720px) {
+    .tx-form-compact .tx-form-grid {
+        grid-template-columns: 1fr;
+    }
+    .tx-form-compact .tx-form-submit label {
+        display: none;
+    }
+}
+
+
+/* ========== Collapsible Filter & Expandable Transaction List ========== */
+.compact-toggle-btn {
+    width: auto !important;
+    padding: 0.45rem 0.9rem !important;
+    font-size: 0.84rem !important;
+    font-weight: 600 !important;
+    border-radius: 0.5rem !important;
+    background: #eef2ff !important;
+    color: #4338ca !important;
+    border: 1px solid #c7d2fe !important;
+    cursor: pointer;
+    transition: all 0.18s ease;
+}
+
+.compact-toggle-btn:hover {
+    background: #e0e7ff !important;
+}
+
+.filter-advanced-body {
+    overflow: hidden;
+    margin-top: 0.75rem;
+    transition: max-height 0.25s ease, opacity 0.2s ease, margin-top 0.2s ease;
+    max-height: 600px;
+    opacity: 1;
+}
+
+.filter-advanced-body.is-collapsed {
+    max-height: 0;
+    opacity: 0;
+    margin-top: 0;
+    pointer-events: none;
+}
+
+/* Collapse transaction list to first 5 items by default */
+#transaction-list.tx-list-collapsed > li.transaction-item:nth-child(n+6) {
+    display: none;
+}
+
+.tx-expand-btn {
+    width: 100% !important;
+    margin-top: 0.75rem !important;
+    padding: 0.6rem 1rem !important;
+    background: rgba(99, 102, 241, 0.08) !important;
+    color: #4338ca !important;
+    border: 1px dashed #a5b4fc !important;
+    border-radius: 0.75rem !important;
+    font-size: 0.88rem !important;
+    font-weight: 600 !important;
+    cursor: pointer;
+    transition: all 0.18s ease;
+}
+
+.tx-expand-btn:hover {
+    background: rgba(99, 102, 241, 0.16) !important;
+}

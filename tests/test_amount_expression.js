@@ -11,8 +11,8 @@ const path = require('path');
 const scriptPath = path.join(__dirname, '..', 'web', 'static', 'js', 'script.js');
 const source = fs.readFileSync(scriptPath, 'utf8');
 
-const START = '// Helper: Parse string with dots/commas to number';
-const END = '// Smart Input Logic: calculate sums, format on blur, revert on focus';
+const START = '// Helper: Parse string with dots/commas and Vietnamese currency shorthands to number';
+const END = '// Smart Input Logic: calculate sums, live preview for all shorthands, format on blur, safe revert on focus';
 
 const startIndex = source.indexOf(START);
 const endIndex = source.indexOf(END, startIndex);
@@ -70,9 +70,41 @@ check('null -> 0', evaluate(null), 0);
 check('trailing operator 76+', evaluate('76+'), 76000);
 check('garbage -> 0', evaluate('abc'), 0);
 
+// Vietnamese infix & compound shorthands
+check('infix 1tr5 -> 1.500.000', evaluate('1tr5'), 1500000);
+check('infix 1tr25 -> 1.250.000', evaluate('1tr25'), 1250000);
+check('infix 1tr05 -> 1.050.000', evaluate('1tr05'), 1050000);
+check('infix 1tr500 -> 1.500.000', evaluate('1tr500'), 1500000);
+check('infix 1tr005 -> 1.005.000', evaluate('1tr005'), 1005000);
+check('compound 1tr200k -> 1.200.000', evaluate('1tr200k'), 1200000);
+check('compound 1tr50k -> 1.050.000', evaluate('1tr50k'), 1050000);
+check('compound 1tr50k5 -> 1.050.500', evaluate('1tr50k5'), 1050500);
+check('spaced 1 tr 5 -> 1.500.000', evaluate('1 tr 5'), 1500000);
+check('decimal dot 1.5tr -> 1.500.000', evaluate('1.5tr'), 1500000);
+check('decimal dot 2.5k -> 2.500', evaluate('2.5k'), 2500);
+check('thousands dot 1.500k -> 1.500.000', evaluate('1.500k'), 1500000);
+check('unit 1k -> 1.000', evaluate('1k'), 1000);
+check('infix 1k5 -> 1.500', evaluate('1k5'), 1500);
+check('infix 50k5 -> 50.500', evaluate('50k5'), 50500);
+check('infix 15k500 -> 15.500', evaluate('15k500'), 15500);
+check('billion 1ty5 -> 1.500.000.000', evaluate('1ty5'), 1500000000);
+check('billion 1tỷ200tr -> 1.200.000.000', evaluate('1tỷ200tr'), 1200000000);
+check('colloquial 1cu5 -> 1.500.000', evaluate('1cu5'), 1500000);
+check('colloquial 1củ5 -> 1.500.000', evaluate('1củ5'), 1500000);
+check('colloquial 2lit5 -> 250.000', evaluate('2lit5'), 250000);
+check('colloquial 2xị5 -> 250.000', evaluate('2xị5'), 250000);
+check('exact VND 500đ -> 500', evaluate('500đ'), 500);
+check('exact VND 1500d -> 1.500', evaluate('1500d'), 1500);
+check('exact VND 500vnd -> 500', evaluate('500vnd'), 500);
+check('compound expr 1tr5 + 50k5 -> 1.550.500', evaluate('1tr5 + 50k5'), 1550500);
+check('compound expr 2tr - 350k -> 1.650.000', evaluate('2tr - 350k'), 1650000);
+check('compound expr 1tr2 * 2 -> 2.400.000', evaluate('1tr2 * 2'), 2400000);
+check('parentheses (50k + 25k) * 2 -> 150.000', evaluate('(50k + 25k) * 2'), 150000);
+
 // getFullAmount reads from an input-like object
 check('getFullAmount expression', getFullAmount({ value: '76+133' }), 209000);
 check('getFullAmount plain', getFullAmount({ value: '100' }), 100000);
+check('getFullAmount 1tr5', getFullAmount({ value: '1tr5' }), 1500000);
 
 console.log();
 if (failures.length) {
