@@ -1,17 +1,36 @@
-from flask import Flask, render_template, request, jsonify, Response, send_file
-from flask_socketio import SocketIO, emit
+from flask import Flask, render_template, request, jsonify, Response, send_file, session, redirect, url_for
+from flask_socketio import SocketIO
+from itsdangerous import BadData, URLSafeTimedSerializer
+from werkzeug.middleware.proxy_fix import ProxyFix
 import csv
 import gzip
+import hashlib
+import hmac
 import io
-from money_tracker.backend.manager import FinanceManager
-from money_tracker.backend.security import VaultSecurityError
-from money_tracker.backend import ai_client
 import os
-import subprocess
+import secrets
+import socket
 import json
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 import sys
 import threading
+
+# Support running both as `money_tracker.web.app` and as standalone cloned repo (e.g. Render/PythonAnywhere)
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PARENT_ROOT = os.path.dirname(_PKG_ROOT)
+for _p in (_PARENT_ROOT, _PKG_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    from money_tracker.backend.manager import FinanceManager
+    from money_tracker.backend.security import VaultSecurityError
+    from money_tracker.backend import food_places
+except ImportError:
+    from backend.manager import FinanceManager
+    from backend.security import VaultSecurityError
+    from backend import food_places
 
 try:
     from dotenv import load_dotenv
@@ -19,6 +38,7 @@ except ImportError:  # optional: real environment variables still work without i
     load_dotenv = None
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 socketio = SocketIO(app, cors_allowed_origins="*")
 
 # Pick up template edits without a restart (keeps HTML/JS in sync while developing)
@@ -87,12 +107,127 @@ else:
     # Running as .py script — DB sits at project root
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Load API keys / secrets (FREEGG_API_KEY, VAULT_ENCRYPTION_KEY, ...) from .env
+# Load API keys / secrets (APP_PASSWORD, APP_SECRET_KEY, VAULT_ENCRYPTION_KEY, ...) from .env
 if load_dotenv is not None:
     for _env_dir in (root_dir, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
         load_dotenv(os.path.join(_env_dir, '.env'))
 
-manager = FinanceManager(db_path=os.path.join(root_dir, 'money_tracker.db'))
+# Session & Cloud Auth Configuration (active automatically whenever APP_PASSWORD is set)
+_env_secret = (os.getenv('APP_SECRET_KEY') or '').strip()
+if _env_secret:
+    app.secret_key = _env_secret
+elif (os.getenv('APP_PASSWORD') or '').strip():
+    # Stable secret derived from APP_PASSWORD + root_dir so 30-day sessions survive restarts
+    app.secret_key = hashlib.sha256(f"mt:{os.getenv('APP_PASSWORD')}:{root_dir}".encode('utf-8')).hexdigest()
+else:
+    app.secret_key = secrets.token_hex(32)
+
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
+_LOGIN_FAILURES = {}  # ip -> (count, blocked_until_ts)
+_LOGIN_LOCK = threading.Lock()
+_PUBLIC_PATHS = ('/login', '/logout', '/manifest.json', '/sw.js', '/health')
+
+
+def _get_app_password():
+    return (os.getenv('APP_PASSWORD') or '').strip()
+
+
+def _is_auth_enabled():
+    return bool(_get_app_password())
+
+
+@app.context_processor
+def inject_auth_state():
+    # DISABLE_REALTIME=1 skips the Socket.IO client: on single-worker WSGI hosts
+    # (e.g. PythonAnywhere free) long-polling would block the only worker.
+    realtime = (os.getenv('DISABLE_REALTIME') or '').strip().lower() not in ('1', 'true', 'yes')
+    return {'auth_enabled': _is_auth_enabled(), 'realtime_enabled': realtime}
+
+
+@app.before_request
+def require_login_when_configured():
+    if not _is_auth_enabled():
+        return None
+    path = request.path or '/'
+    if path.startswith('/static/') or path in _PUBLIC_PATHS:
+        return None
+    if session.get('mt_authenticated') is True:
+        return None
+    if path.startswith('/api/') or request.method != 'GET':
+        return jsonify({'success': False, 'error': 'Vui lòng đăng nhập'}), 401
+    return redirect(url_for('login_page', next=request.full_path.rstrip('?')))
+
+
+@socketio.on('connect')
+def _socketio_auth_check():
+    if _is_auth_enabled() and session.get('mt_authenticated') is not True:
+        return False
+
+
+@app.route('/health')
+def health_check():
+    return jsonify({'ok': True})
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login_page():
+    if not _is_auth_enabled():
+        return redirect('/')
+
+    next_url = request.values.get('next') or '/'
+    if not next_url.startswith('/') or next_url.startswith('//'):
+        next_url = '/'
+
+    if request.method == 'GET':
+        if session.get('mt_authenticated') is True:
+            return redirect(next_url)
+        return render_template('login.html', error=None, next_url=next_url)
+
+    client_ip = request.remote_addr or 'unknown'
+    now = time.time()
+    with _LOGIN_LOCK:
+        count, blocked_until = _LOGIN_FAILURES.get(client_ip, (0, 0.0))
+        if now < blocked_until:
+            wait_s = int(blocked_until - now) + 1
+            return render_template('login.html', error=f'Thử sai quá nhiều lần. Vui lòng đợi {wait_s} giây.', next_url=next_url), 429
+
+    submitted = (request.form.get('password') or '').strip()
+    expected = _get_app_password()
+    if hmac.compare_digest(submitted, expected):
+        with _LOGIN_LOCK:
+            _LOGIN_FAILURES.pop(client_ip, None)
+        session['mt_authenticated'] = True
+        session.permanent = bool(request.form.get('remember'))
+        return redirect(next_url)
+
+    with _LOGIN_LOCK:
+        count, _ = _LOGIN_FAILURES.get(client_ip, (0, 0.0))
+        count += 1
+        blocked_until = (now + 60.0) if count >= 5 else 0.0
+        if count >= 5:
+            count = 0
+        _LOGIN_FAILURES[client_ip] = (count, blocked_until)
+
+    return render_template('login.html', error='Mật khẩu / mã PIN không đúng.', next_url=next_url), 401
+
+
+@app.route('/logout')
+def logout_page():
+    session.clear()
+    return redirect(url_for('login_page') if _is_auth_enabled() else '/')
+
+
+_custom_db_path = (os.getenv('MONEY_TRACKER_DB_PATH') or '').strip()
+if _custom_db_path:
+    os.makedirs(os.path.dirname(os.path.abspath(_custom_db_path)), exist_ok=True)
+    _db_path = _custom_db_path
+else:
+    _db_path = os.path.join(root_dir, 'money_tracker.db')
+
+manager = FinanceManager(db_path=_db_path)
 
 # Cache for recurring contribution check with thread-safety
 _last_contribution_check = None
@@ -123,11 +258,175 @@ def index():
     transactions = manager.get_recent_transactions(current_month)
     balance = sum(t.amount if t.type == 'income' else -t.amount for t in transactions)
     
-    return render_template('index.html', balance=balance, transactions=transactions)
+    food_default = (os.getenv('FOOD_SEARCH_DEFAULT_ADDRESS') or '').strip()
+    return render_template('index.html', balance=balance, transactions=transactions,
+                           food_default_area=food_default.partition(',')[2].strip())
+
+
+@app.post('/api/nearby-food')
+def nearby_food():
+    api_key = (os.getenv('GOOGLE_PLACES_API_KEY') or '').strip()
+    if not api_key:
+        return jsonify(error='Chưa cấu hình Google Places API key. Bạn vẫn có thể mở Google Maps.'), 503
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Dữ liệu tìm kiếm không hợp lệ.'), 400
+
+    dish = data.get('dish', 'Quán ăn')
+    address = data.get('address', '')
+    radius = data.get('radius_km', 4)
+    max_price = data.get('max_price')
+    coordinates = data.get('coordinates')
+    if (not isinstance(dish, str) or not 1 <= len(dish.strip()) <= 80
+            or not isinstance(address, str) or len(address) > 160
+            or type(radius) not in (int, float) or not 1 <= radius <= 10
+            or (max_price is not None and (type(max_price) is not int or not 1 <= max_price <= 10000000))):
+        return jsonify(error='Kiểm tra lại món ăn, bán kính hoặc giá tối đa.'), 400
+    if coordinates is not None:
+        if not isinstance(coordinates, dict):
+            return jsonify(error='Tọa độ không hợp lệ.'), 400
+        lat, lon = coordinates.get('latitude'), coordinates.get('longitude')
+        if (type(lat) not in (int, float) or not -90 <= lat <= 90
+                or type(lon) not in (int, float) or not -180 <= lon <= 180):
+            return jsonify(error='Tọa độ không hợp lệ.'), 400
+        coordinates = {'latitude': lat, 'longitude': lon}
+
+    address = address.strip() or (os.getenv('FOOD_SEARCH_DEFAULT_ADDRESS') or '').strip()
+    if not address and coordinates is None:
+        return jsonify(error='Hãy nhập địa chỉ hoặc dùng vị trí hiện tại.'), 400
+    try:
+        matched_address, places = food_places.search(api_key, dish.strip(), address, coordinates, radius, max_price)
+    except food_places.PlacesError as error:
+        return jsonify(error=str(error)), 502
+
+    signer = URLSafeTimedSerializer(app.secret_key, salt='nearby-food-photo')
+    for place in places:
+        photo = place.pop('photo')
+        if photo:
+            place['photo_url'] = url_for('nearby_food_photo', token=signer.dumps(photo['name']))
+            place['photo_authors'] = photo.get('authorAttributions', [])
+    response = jsonify(places=places, matched_address=matched_address)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.get('/api/nearby-food/photo/<token>')
+def nearby_food_photo(token):
+    api_key = (os.getenv('GOOGLE_PLACES_API_KEY') or '').strip()
+    if not api_key:
+        return '', 404
+    signer = URLSafeTimedSerializer(app.secret_key, salt='nearby-food-photo')
+    try:
+        name = signer.loads(token, max_age=900)
+        photo_url = food_places.photo_url(api_key, name)
+    except (BadData, food_places.PlacesError):
+        return '', 404
+    response = redirect(photo_url)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+@app.route('/manifest.json')
+def pwa_manifest():
+    return send_file(
+        os.path.join(_STATIC_DIR, 'manifest.json'),
+        mimetype='application/manifest+json'
+    )
+
+
+@app.route('/sw.js')
+def pwa_service_worker():
+    version = _asset_version()
+    precache = [
+        '/',
+        '/manifest.json',
+        f'/static/css/style.css?v={version}',
+        f'/static/js/script.js?v={version}',
+        f'/static/js/features.js?v={version}',
+        '/static/icons/icon-192.png',
+        '/static/icons/icon-512.png',
+    ]
+    sw_path = os.path.join(_STATIC_DIR, 'sw.js')
+    with open(sw_path, 'r', encoding='utf-8') as f:
+        sw_source = f.read().replace('__PRECACHE_URLS__', json.dumps(precache))
+    resp = Response(sw_source, mimetype='application/javascript')
+    resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    resp.headers['Service-Worker-Allowed'] = '/'
+    return resp
+
+
+@app.route('/api/network-info')
+def get_network_info():
+    """Return LAN & Tailscale URLs so the user can open the PWA on Android."""
+    port = request.host.split(':')[1] if ':' in request.host else '5000'
+    lan_ip = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(('8.8.8.8', 80))
+            lan_ip = s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        lan_ip = None
+
+    all_ips = []
+    tailscale_ip = None
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip.startswith('127.') or ip in all_ips:
+                continue
+            all_ips.append(ip)
+            # Tailscale CGNAT range 100.64.0.0/10
+            parts = ip.split('.')
+            if len(parts) == 4 and parts[0] == '100' and 64 <= int(parts[1]) <= 127:
+                tailscale_ip = ip
+    except Exception:
+        pass
+
+    return jsonify({
+        'success': True,
+        'port': port,
+        'lan_ip': lan_ip,
+        'lan_url': f'http://{lan_ip}:{port}' if lan_ip else None,
+        'tailscale_ip': tailscale_ip,
+        'tailscale_url': f'http://{tailscale_ip}:{port}' if tailscale_ip else None,
+        'ips': all_ips
+    })
+
 
 @app.route('/reports')
 def reports():
     return render_template('reports.html')
+
+
+_RECENT_ADD_LOCK = threading.Lock()
+_RECENT_ADD_CACHE = {}  # key -> timestamp
+
+
+def _is_duplicate_add_submission(client_id, sig, window_seconds=2.5):
+    """Prevent accidental double/spam taps on mobile from inserting duplicate rows."""
+    now = time.time()
+    with _RECENT_ADD_LOCK:
+        # Prune stale entries
+        stale = [k for k, ts in _RECENT_ADD_CACHE.items() if now - ts > 60.0]
+        for k in stale:
+            _RECENT_ADD_CACHE.pop(k, None)
+
+        if client_id:
+            cid_key = ('cid', str(client_id))
+            if cid_key in _RECENT_ADD_CACHE:
+                return True
+            _RECENT_ADD_CACHE[cid_key] = now
+
+        sig_key = ('sig', sig)
+        prev_ts = _RECENT_ADD_CACHE.get(sig_key)
+        if prev_ts is not None and (now - prev_ts) <= window_seconds:
+            return True
+        _RECENT_ADD_CACHE[sig_key] = now
+        return False
 
 
 @app.route('/add', methods=['POST'])
@@ -166,6 +465,12 @@ def add_transaction():
         else:
             asset_id = None
 
+        description = data.get('description', '')
+        date_val = data.get('date')
+        dedup_sig = (round(amount, 2), category, tx_type, str(description).strip().lower(), str(date_val or ''), asset_id)
+        if _is_duplicate_add_submission(data.get('client_id'), dedup_sig):
+            return jsonify({'success': True, 'deduplicated': True}), 200
+
         raw_tags = data.get('tags')
         if isinstance(raw_tags, str):
             tags = [t.strip() for t in raw_tags.split(',') if t.strip()]
@@ -178,11 +483,17 @@ def add_transaction():
             amount=amount,
             category=category,
             type=tx_type,
-            description=data.get('description', ''),
-            date=data.get('date'),
+            description=description,
+            date=date_val,
             asset_id=asset_id,
             tags=tags
         )
+        # Reinforce category learning whenever the user saves a note with a category
+        if description and str(description).strip() and category != 'Transfer':
+            try:
+                manager.storage.record_category_feedback(str(description).strip(), category, accepted=True)
+            except Exception:
+                pass
         socketio.emit('data_updated', {'type': 'transaction', 'action': 'add'})
         return jsonify({'success': True}), 201
         
@@ -242,15 +553,26 @@ def update_transaction(transaction_id):
         else:
             tags = None
         
+        old_tx = manager.storage.get_transaction(transaction_id)
+        new_desc = data.get('description', '')
+
         manager.update_transaction(
             transaction_id=transaction_id,
             amount=amount,
             category=category,
             type=tx_type,
-            description=data.get('description', ''),
+            description=new_desc,
             date=data['date'],
             tags=tags
         )
+        # Learn automatically when the user edits a transaction to fix its category or note
+        learn_desc = str(new_desc or (old_tx.description if old_tx else '') or '').strip()
+        if learn_desc and category != 'Transfer':
+            try:
+                rejected = [old_tx.category] if (old_tx and old_tx.category and old_tx.category != category) else None
+                manager.storage.record_category_correction(learn_desc, category, rejected_categories=rejected)
+            except Exception:
+                pass
         socketio.emit('data_updated', {'type': 'transaction', 'action': 'update'})
         return jsonify({'success': True})
         
@@ -529,6 +851,7 @@ def category_feedback():
         description = (data.get('description') or '').strip()
         category = (data.get('category') or '').strip()
         accepted = bool(data.get('accepted', False))
+        rejected_categories = data.get('rejected_categories')
 
         if not description or not category:
             return jsonify({
@@ -536,7 +859,10 @@ def category_feedback():
                 'error': 'description and category are required'
             }), 400
 
-        manager.storage.record_category_feedback(description, category, accepted)
+        if accepted and isinstance(rejected_categories, list) and rejected_categories:
+            manager.storage.record_category_correction(description, category, rejected_categories=rejected_categories)
+        else:
+            manager.storage.record_category_feedback(description, category, accepted)
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -776,88 +1102,6 @@ def backup_database():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-@app.route('/ag-quota')
-def ag_quota_dashboard():
-    return render_template('ag_quota.html')
-
-@app.route('/api/ag-quota')
-def get_ag_quota_data():
-    try:
-        # Path to the ag-quota binary
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        exe_path = os.path.join(base_dir, 'anti-gravity-quota', 'ag-quota.exe')
-        
-        # Run the command with --all and --json flags
-        # Use shell=True on Windows to avoid some path issues, but direct list is safer if exe_path is correct.
-        # Ensure we capture stderr to debug.
-        result = subprocess.run(
-            [exe_path, 'quota', '--all', '--json'], 
-            capture_output=True, 
-            text=True, 
-            cwd=os.path.dirname(exe_path),
-            encoding='utf-8', # Force utf-8
-            errors='replace'
-        )
-        
-        if result.returncode != 0:
-            return jsonify({'error': f"Command failed: {result.stderr}"}), 500
-            
-        # Parse the NDJSON output (multiple JSON objects, one per line or concatenated)
-        output = result.stdout.strip()
-        data = []
-        if output:
-            # Attempt to split by closing brace + newline or just sequential parsing if possible
-            # Simple approach: split by lines, try parse each.
-            # If formatted with newlines (pretty printed?), this might be harder.
-            # The CLI output shown in tool use seems to be pretty-printed.
-            # Use a regex or simple decoder to handle concatenated JSONs.
-            
-            # Since the CLI output shown was pretty-printed, we can't just split by line.
-            # We will use raw string manipulation to find separate json objects.
-            # Or better, we can assume the CLI outputs valid separate JSONs.
-            decoder = json.JSONDecoder()
-            pos = 0
-            while pos < len(output):
-                try:
-                    obj, idx = decoder.raw_decode(output[pos:])
-                    data.append(obj)
-                    pos += idx
-                    # Skip whitespace
-                    while pos < len(output) and output[pos].isspace():
-                        pos += 1
-                except json.JSONDecodeError:
-                    break
-                    
-        return jsonify(data)
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-@app.route('/api/add-account', methods=['POST'])
-def add_account():
-    try:
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        exe_path = os.path.join(base_dir, 'anti-gravity-quota', 'ag-quota.exe')
-        
-        # Start the login process. Since it interacts with the browser, we start it detached?
-        # No, 'login' command blocks until success. We want to wait for it so the UI knows when it's done.
-        # But requests have timeout. 
-        # For now, we'll run it synchronously. The user has to click "Login" in browser quickly.
-        
-        result = subprocess.run(
-            [exe_path, 'login'],
-            capture_output=True,
-            text=True,
-            cwd=os.path.dirname(exe_path)
-        )
-        
-        if result.returncode != 0:
-             return jsonify({'success': False, 'error': result.stderr}), 500
-             
-        return jsonify({'success': True})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-# ========== Financial Goals endpoints ==========
 @app.route('/api/goals', methods=['GET'])
 def get_goals():
     try:
@@ -945,79 +1189,6 @@ def toggle_goal_completed(goal_id):
         return jsonify({'success': False, 'error': 'Không tìm thấy mục tiêu'}), 404
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
-
-# ========== AI assistant (FreeGG Responses API) ==========
-AI_SYSTEM_PROMPT = (
-    'Bạn là trợ lý tài chính cá nhân trong ứng dụng Money Tracker. '
-    'Trả lời ngắn gọn (tối đa 5 câu), bằng tiếng Việt, đơn vị VND. '
-    'Nếu thiếu dữ liệu thì nói rõ là chưa đủ thông tin thay vì bịa số liệu.'
-)
-
-
-def _build_finance_context():
-    """Compact snapshot of the real numbers, only added when the client asks for it."""
-    month = datetime.now().strftime('%Y-%m')
-    stats = manager.get_all_time_stats() or {}
-    income = float(stats.get('income') or 0)
-    expense = float(stats.get('expense') or 0)
-    net_month = float(manager.get_balance(month) or 0)
-    return (
-        f"Hôm nay: {datetime.now().strftime('%Y-%m-%d')}. Tháng hiện tại: {month}. "
-        f"Chênh lệch thu - chi tháng này: {net_month:,.0f} VND. "
-        f"Tổng thu mọi thời kỳ: {income:,.0f} VND. Tổng chi mọi thời kỳ: {expense:,.0f} VND."
-    )
-
-
-@app.route('/api/ai/status')
-def ai_status():
-    """Report whether FREEGG_API_KEY is set (the key itself is masked)."""
-    info = ai_client.status()
-    info['ready'] = info['configured']
-    return jsonify(info)
-
-
-@app.route('/api/ai/chat', methods=['POST'])
-def ai_chat():
-    """Send a chat turn to FreeGG.
-
-    Body: {"prompt": "..."} or {"messages": [{"role": "user", "content": "..."}]}.
-    Optional: "model", "max_output_tokens", "temperature", "include_finance_context".
-    """
-    data = request.get_json(silent=True) or {}
-    prompt = (data.get('prompt') or data.get('message') or '').strip()
-    messages = data.get('messages')
-
-    if messages is None:
-        if not prompt:
-            return jsonify({'success': False, 'error': 'Thiếu nội dung tin nhắn'}), 400
-        messages = [{'role': 'user', 'content': prompt}]
-    elif not isinstance(messages, list):
-        return jsonify({'success': False, 'error': 'messages phải là một danh sách'}), 400
-
-    if data.get('include_finance_context') and messages:
-        context = AI_SYSTEM_PROMPT + ' ' + _build_finance_context()
-        messages = [{'role': 'system', 'content': context}] + list(messages)
-
-    try:
-        result = ai_client.create_response(
-            messages=messages,
-            model=data.get('model') or None,
-            max_output_tokens=data.get('max_output_tokens'),
-            temperature=data.get('temperature')
-        )
-    except ValueError as e:
-        return jsonify({'success': False, 'error': str(e)}), 400
-    except ai_client.AiClientError as e:
-        # 502: the upstream provider failed, the browser's request was fine
-        return jsonify(e.to_dict()), 502
-
-    return jsonify({
-        'success': True,
-        'reply': result['text'],
-        'model': result['model'],
-        'usage': result['usage']
-    })
-
 
 # ========== Net Worth, Categories, Tags, Rules, Bulk & CSV Import ==========
 @app.route('/api/net-worth-history')

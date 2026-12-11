@@ -182,11 +182,12 @@ check('/export empty range still returns a valid CSV',
       r.status_code == 200 and len(r.data.decode('utf-8-sig').splitlines()) == 1,
       r.data[:40])
 
-for path in ['/api/magic-assistant', '/api/ai-parse', '/api/switch-model']:
+for path in ['/api/magic-assistant', '/api/ai-parse', '/api/switch-model', '/api/ai/chat']:
     resp = client.post(path)
     check('removed endpoint ' + path, resp.status_code == 404, resp.status_code)
-resp = client.get('/api/ai-info')
-check('removed endpoint /api/ai-info', resp.status_code == 404, resp.status_code)
+for path in ['/api/ai-info', '/api/ai/status']:
+    resp = client.get(path)
+    check('removed endpoint ' + path, resp.status_code == 404, resp.status_code)
 
 print()
 if failures:

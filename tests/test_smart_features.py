@@ -137,6 +137,44 @@ check('/api/suggest-category exposes categories list',
 check('/api/suggest-category keeps legacy category field',
       data.get('category') == data.get('best_category'), data)
 
+# ---------------- user correction learning (override old history) ----------------
+for i in range(5):
+    manager.add_transaction(45000, 'Food', 'expense', 'mua trà sữa', date=f'2026-07-0{i+1} 14:00:00')
+
+before_fix = client.get('/api/suggest-category?q=mua+tr%C3%A0+s%E1%BB%AFa&type=expense').get_json()
+check('before correction suggests old Food history', before_fix['category'] == 'Food', before_fix)
+
+# User manually overrides Food -> Coffee & Drinks
+r = client.post('/api/category-feedback', json={
+    'description': 'mua trà sữa',
+    'category': 'Coffee & Drinks',
+    'accepted': True,
+    'rejected_categories': ['Food']
+})
+check('correction feedback accepted', r.status_code == 200 and r.get_json()['success'])
+
+after_fix = client.get('/api/suggest-category?q=mua+tr%C3%A0+s%E1%BB%AFa&type=expense').get_json()
+check('after 1 correction suggests Coffee & Drinks confidently',
+      after_fix['category'] == 'Coffee & Drinks' and after_fix['confident'], after_fix)
+
+fuzzy_fix = client.get('/api/suggest-category?q=mua+tr%C3%A0+s%E1%BB%AFa+tr%C6%B0a&type=expense').get_json()
+check('fuzzy note after correction also suggests Coffee & Drinks',
+      fuzzy_fix['category'] == 'Coffee & Drinks', fuzzy_fix)
+
+# Editing an existing transaction's category also teaches the suggester
+tx_other = manager.add_transaction(60000, 'Other', 'expense', 'đổ xăng xe máy', date='2026-07-10 08:00:00')
+r_upd = client.put(f'/update/{tx_other.id}', json={
+    'amount': 60000,
+    'category': 'Fuel',
+    'type': 'expense',
+    'description': 'đổ xăng xe máy',
+    'date': '2026-07-10 08:00:00'
+})
+check('PUT /update teaches category correction', r_upd.status_code == 200)
+fuel_sug = client.get('/api/suggest-category?q=%C4%91%E1%BB%95+x%C4%83ng+xe+m%C3%A1y&type=expense').get_json()
+check('after editing tx to Fuel -> suggests Fuel confidently',
+      fuel_sug['category'] == 'Fuel' and fuel_sug['confident'], fuel_sug)
+
 print()
 if failures:
     print('FAILED:', failures)

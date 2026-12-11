@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#6366f1">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.json">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static', filename='icons/icon-192.png') }}">
+    <title>Đăng Nhập — Money Tracker</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 1.25rem;
+            background: linear-gradient(135deg, #eef2ff 0%, #f5f3ff 50%, #ecfeff 100%);
+            color: #1f2937;
+        }
+        .login-card {
+            width: 100%;
+            max-width: 390px;
+            background: rgba(255, 255, 255, 0.92);
+            backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.7);
+            border-radius: 1.5rem;
+            padding: 2rem 1.75rem;
+            box-shadow: 0 20px 45px rgba(79, 70, 229, 0.12);
+            text-align: center;
+        }
+        .login-icon {
+            width: 72px;
+            height: 72px;
+            border-radius: 1.25rem;
+            margin: 0 auto 1rem;
+            box-shadow: 0 8px 20px rgba(99, 102, 241, 0.25);
+        }
+        h1 { font-size: 1.45rem; font-weight: 700; margin-bottom: 0.35rem; }
+        p.sub { font-size: 0.88rem; color: #6b7280; margin-bottom: 1.5rem; }
+        .err {
+            background: #fef2f2;
+            color: #dc2626;
+            border: 1px solid #fecaca;
+            border-radius: 0.75rem;
+            padding: 0.65rem 0.85rem;
+            font-size: 0.86rem;
+            margin-bottom: 1rem;
+            text-align: left;
+        }
+        form { text-align: left; display: flex; flex-direction: column; gap: 0.95rem; }
+        label { font-size: 0.84rem; font-weight: 600; color: #374151; display: block; margin-bottom: 0.35rem; }
+        input[type="password"] {
+            width: 100%;
+            padding: 0.85rem 1rem;
+            font-size: 16px;
+            border-radius: 0.85rem;
+            border: 1.5px solid #d1d5db;
+            outline: none;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
+        input[type="password"]:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.14);
+        }
+        .remember {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.85rem;
+            color: #4b5563;
+            cursor: pointer;
+        }
+        .remember input { width: 16px; height: 16px; accent-color: #6366f1; }
+        button[type="submit"] {
+            width: 100%;
+            padding: 0.9rem;
+            font-size: 1rem;
+            font-weight: 700;
+            color: white;
+            background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+            border: none;
+            border-radius: 0.85rem;
+            cursor: pointer;
+            box-shadow: 0 8px 20px rgba(99, 102, 241, 0.3);
+            transition: transform 0.15s ease, opacity 0.15s ease;
+        }
+        button[type="submit"]:active { transform: scale(0.98); }
+    </style>
+</head>
+
+<body>
+    <div class="login-card">
+        <img class="login-icon" src="{{ url_for('static', filename='icons/icon-192.png') }}" alt="Money Tracker">
+        <h1>Money Tracker</h1>
+        <p class="sub">Nhập mật khẩu / mã PIN để truy cập dữ liệu tài chính của bạn</p>
+
+        {% if error %}
+        <div class="err">{{ error }}</div>
+        {% endif %}
+
+        <form method="POST" action="/login">
+            <input type="hidden" name="next" value="{{ next_url or '/' }}">
+            <div>
+                <label for="password">Mật khẩu / Mã PIN</label>
+                <input type="password" id="password" name="password" required autofocus autocomplete="current-password"
+                    placeholder="Nhập mật khẩu...">
+            </div>
+            <label class="remember">
+                <input type="checkbox" name="remember" value="1" checked>
+                Ghi nhớ đăng nhập 30 ngày trên thiết bị này
+            </label>
+            <button type="submit">Mở Khóa</button>
+        </form>
+    </div>
+</body>
+
+</html>

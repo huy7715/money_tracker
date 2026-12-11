@@ -3,7 +3,15 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#6366f1">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Money Tracker">
+    <link rel="manifest" href="/manifest.json">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static', filename='icons/icon-192.png') }}">
+    <link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/icon-192.png') }}">
     <title>Quản Lý Chi Tiêu</title>
     <!-- Warm up the CDN connections early (faster startup) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -17,7 +25,7 @@
         rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Deferred so the page renders before these libraries finish downloading -->
-    <script defer src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+    {% if realtime_enabled %}<script defer src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>{% endif %}
     <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
@@ -52,8 +60,13 @@
                 <a href="/reports" class="sidebar-link">Báo Cáo Tháng</a>
                 <a href="#" id="open-cat-rules-btn" class="sidebar-link">Danh Mục & Luật</a>
                 <a href="#" id="open-csv-import-btn" class="sidebar-link">Nhập CSV</a>
+                <a href="#" id="open-mobile-connect-btn" class="sidebar-link">Mở Trên Điện Thoại</a>
+                <a href="#" id="pwa-install-btn" class="sidebar-link" style="display: none; background: #6366f1; color: white; font-weight: 600;">Cài App Lên Màn Hình</a>
                 <a href="/export" class="sidebar-link" title="Tải toàn bộ giao dịch (mọi tháng) ra CSV/Excel">Xuất tất cả dữ liệu</a>
                 <a href="/api/backup" class="sidebar-link" target="_blank">Sao Lưu</a>
+                {% if auth_enabled %}
+                <a href="/logout" class="sidebar-link" style="color: #ef4444;">Đăng Xuất</a>
+                {% endif %}
             </div>
         </aside>
 
@@ -61,17 +74,6 @@
         <div class="container">
             <header style="position: relative;">
                 <h1>Quản Lý Chi Tiêu</h1>
-                <div style="position: absolute; top: 0; right: 0; display: flex; gap: 0.5rem;">
-                    <button id="reset-bg-btn" title="Đặt lại nền" aria-label="Đặt lại hình nền"
-                        style="background: rgba(255,255,255,0.3); width: 40px; height: 40px; border-radius: 50%; padding: 0; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(5px); color: #ef4444; border: none; cursor: pointer;">
-                        ✕
-                    </button>
-                    <button id="bg-btn" title="Đổi hình nền" aria-label="Đổi hình nền"
-                        style="background: rgba(255,255,255,0.3); width: 40px; height: 40px; border-radius: 50%; padding: 0; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(5px); border: none; cursor: pointer;">
-                        🎨
-                    </button>
-                    <input type="file" id="bg-input" accept="image/*" hidden>
-                </div>
                 <div class="balance-card">
                     <div
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
@@ -91,9 +93,20 @@
                     <a href="#sec-networth">Tài sản ròng</a>
                     <a href="#goals-showcase">Mục tiêu</a>
                 </nav>
+                <button type="button" id="open-nearby-food" class="nearby-food-trigger" aria-haspopup="dialog">
+                    <i class="fas fa-utensils" aria-hidden="true"></i> Ăn gì gần đây?
+                </button>
             </header>
 
             <main>
+                <!-- Offline / Pending Sync Banner (only shown when PC is offline or queued offline transactions exist) -->
+                <div id="offline-sync-banner" class="offline-sync-banner" style="display: none;">
+                    <div class="osb-info">
+                        <span id="offline-sync-status">Đang ở chế độ Offline</span>
+                    </div>
+                    <button type="button" id="offline-sync-now-btn" class="osb-btn">Đồng bộ về PC</button>
+                </div>
+
                 <!-- 1. MOST USED: Quick Add Transaction (compact 2-column grid right at top) -->
                 <section class="add-transaction" id="sec-add-tx">
                     <h3>Thêm Giao Dịch</h3>
@@ -571,7 +584,7 @@
         </div>
 
         <!-- Right Sidebar: Daily Journal -->
-        <aside class="sidebar right-sidebar" style="animation-delay: 0.6s;">
+        <aside class="sidebar right-sidebar" id="sec-diary" style="animation-delay: 0.6s;">
             <div class="sidebar-header">
                 <h3>📝 Nhật Ký</h3>
                 <input type="date" id="diary-date"
@@ -1008,6 +1021,122 @@
             </div>
         </div>
     </div>
+
+    <!-- Mobile Connect / QR Modal -->
+    <div id="mobile-connect-modal" class="modal">
+        <div class="modal-content" style="max-width: 460px; text-align: center;">
+            <span class="close-btn" id="close-mobile-connect-btn" aria-label="Đóng">&times;</span>
+            <h3 style="margin-bottom: 0.5rem;">Mở Money Tracker Trên Android</h3>
+            <p style="font-size: 0.85rem; color: #6b7280; margin-bottom: 1rem;">
+                Quét mã QR hoặc nhập link bên dưới trên <strong>Chrome Android</strong> (cùng Wi-Fi với PC), rồi chọn <b>⋮ → Thêm vào màn hình chính</b> để cài như app thật!
+            </p>
+            <div id="mobile-qr-box" style="display:flex; justify-content:center; margin: 0.75rem 0;">
+                <img id="mobile-qr-img" alt="QR Code kết nối điện thoại" width="200" height="200"
+                    style="border-radius: 0.75rem; border: 1px solid #e5e7eb; padding: 0.5rem; background: white; display: none;">
+            </div>
+            <div style="display:flex; gap:0.5rem; margin-top:0.75rem;">
+                <input type="text" id="mobile-lan-url" readonly value="Đang lấy địa chỉ..."
+                    style="flex:1; text-align:center; font-weight:600; color:#4338ca; background:#eef2ff; border:1px solid #c7d2fe; border-radius:0.6rem; padding:0.55rem;">
+                <button type="button" id="copy-mobile-url-btn" class="bulk-btn-apply">Sao chép</button>
+            </div>
+            <div id="mobile-tailscale-box" style="display:none; margin-top: 0.75rem; font-size: 0.82rem; color: #059669;">
+                Tailscale (dùng 4G/5G mọi nơi): <strong id="mobile-tailscale-url"></strong>
+            </div>
+            <p style="font-size: 0.78rem; color: #6b7280; margin-top: 1rem; text-align: left; line-height: 1.5;">
+                • <b>Lần đầu tiên:</b> Mở link trên Chrome Android khi PC đang bật, chọn <b>⋮ → Thêm vào màn hình chính</b> để lưu cache offline.<br>
+                • <b>Khi tắt PC / ra ngoài:</b> Mở icon Money Tracker trên Android vẫn nhập chi tiêu bình thường — giao dịch sẽ lưu tạm trên điện thoại.<br>
+                • <b>Khi về nhà bật PC:</b> Mở lại app trên điện thoại sẽ <b>tự động đồng bộ</b> (hoặc bấm nút <b>Đồng bộ về PC</b>) đẩy toàn bộ về <code>money_tracker.db</code>.
+            </p>
+        </div>
+    </div>
+
+    <dialog id="nearby-food-dialog" class="nearby-food-dialog" aria-labelledby="nearby-food-title"
+        data-default-area="{{ food_default_area }}">
+        <div class="nearby-food-heading">
+            <h2 id="nearby-food-title">Ăn gì gần đây?</h2>
+            <form method="dialog">
+                <button type="submit" class="nearby-food-secondary" aria-label="Đóng">&times;</button>
+            </form>
+        </div>
+        <form id="nearby-food-form" class="nearby-food-form">
+            <div>
+                <label for="nearby-food-choice">Bạn muốn ăn gì?</label>
+                <div class="nearby-food-row">
+                    <select id="nearby-food-choice" autofocus>
+                        <option value="Quán ăn">Tất cả quán ăn</option>
+                        <option>Phở</option>
+                        <option>Cơm tấm</option>
+                        <option>Bún bò</option>
+                        <option>Bánh mì</option>
+                        <option>Quán chay</option>
+                        <option>Quán cà phê</option>
+                        <option>Tiệm bánh</option>
+                    </select>
+                    <button type="button" id="nearby-food-suggest" class="nearby-food-secondary">Gợi ý món</button>
+                </div>
+            </div>
+            <div>
+                <label for="nearby-food-area">Khu vực tìm kiếm</label>
+                <input type="text" id="nearby-food-area" maxlength="160" autocomplete="off"
+                    placeholder="{{ food_default_area or 'Nhập địa chỉ hoặc khu vực' }}">
+                <button type="button" id="nearby-food-locate" class="nearby-food-secondary nearby-food-locate">
+                    <i class="fas fa-location-dot" aria-hidden="true"></i> Dùng vị trí hiện tại
+                </button>
+            </div>
+            <div class="nearby-food-filters">
+                <div>
+                    <label for="nearby-food-radius">Bán kính (km)</label>
+                    <input type="number" id="nearby-food-radius" min="1" max="10" step="0.5" value="4" required>
+                </div>
+                <div>
+                    <label for="nearby-food-price">Giá tối đa (₫)</label>
+                    <input type="number" id="nearby-food-price" min="1" max="10000000" step="1" placeholder="Không giới hạn">
+                </div>
+            </div>
+            <button type="submit" id="nearby-food-search">Tìm quán</button>
+        </form>
+        <p id="nearby-food-status" role="status" class="nearby-food-status">
+            {% if food_default_area %}Để trống khu vực để dùng địa chỉ mặc định.{% endif %}
+            Bộ lọc giá chỉ hiển thị quán có mức giá phù hợp do Google cung cấp.
+        </p>
+        <section id="nearby-food-results" aria-label="Quán tìm được" hidden>
+            <p class="nearby-food-attribution" translate="no">Google Maps</p>
+            <ul id="nearby-food-list" class="nearby-food-list"></ul>
+        </section>
+        <a id="nearby-food-maps" class="nearby-food-maps" target="_blank" rel="noopener noreferrer"
+            href="https://www.google.com/maps/search/?api=1&amp;query=Qu%C3%A1n+%C4%83n">
+            Tìm trực tiếp trên Google Maps <span aria-hidden="true">↗</span>
+        </a>
+        <p class="nearby-food-privacy">
+            Khi tìm quán, khu vực hoặc vị trí được gửi tới Google.
+            <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener noreferrer">Điều khoản Google Maps</a>
+            · <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Quyền riêng tư</a>
+        </p>
+    </dialog>
+
+    <!-- Mobile Bottom Navigation Bar (Android App Feel — only visible on screens <= 768px) -->
+    <nav class="mobile-bottom-nav" aria-label="Điều hướng di động">
+        <a href="#sec-add-tx" class="mbn-item active" data-target="sec-add-tx">
+            <i class="fas fa-plus-circle"></i>
+            <span>Thêm</span>
+        </a>
+        <a href="#sec-transactions" class="mbn-item" data-target="sec-transactions">
+            <i class="fas fa-list-ul"></i>
+            <span>Giao dịch</span>
+        </a>
+        <a href="#sec-chart" class="mbn-item" data-target="sec-chart">
+            <i class="fas fa-chart-pie"></i>
+            <span>Phân tích</span>
+        </a>
+        <a href="#sec-assets" class="mbn-item" data-target="sec-assets">
+            <i class="fas fa-wallet"></i>
+            <span>Tài sản</span>
+        </a>
+        <a href="#sec-diary" class="mbn-item" data-target="sec-diary">
+            <i class="fas fa-book"></i>
+            <span>Nhật ký</span>
+        </a>
+    </nav>
 
     <script src="{{ url_for('static', filename='js/script.js', v=asset_version) }}"></script>
     <script src="{{ url_for('static', filename='js/features.js', v=asset_version) }}"></script>

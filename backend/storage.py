@@ -1,5 +1,4 @@
 import sqlite3
-import os
 import re
 import math
 from contextlib import contextmanager
@@ -803,7 +802,6 @@ class Storage:
     def add_goal(self, title, target_amount, goal_type, year, icon='🎯', color='#6366f1', notes=None):
         with self._conn() as conn:
             cursor = conn.cursor()
-            from datetime import datetime
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             cursor.execute('''
                 INSERT INTO financial_goals (title, target_amount, current_amount, goal_type, year, icon, color, is_completed, notes, created_at, updated_at)
@@ -839,7 +837,6 @@ class Storage:
     def update_goal(self, goal_id, title=None, target_amount=None, current_amount=None, goal_type=None, icon=None, color=None, notes=None):
         with self._conn() as conn:
             cursor = conn.cursor()
-            from datetime import datetime
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             fields = []
             values = []
@@ -882,7 +879,6 @@ class Storage:
     def update_goal_progress(self, goal_id, current_amount):
         with self._conn() as conn:
             cursor = conn.cursor()
-            from datetime import datetime
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             cursor.execute('''
                 UPDATE financial_goals SET current_amount = ?, updated_at = ? WHERE id = ?
@@ -893,7 +889,6 @@ class Storage:
     def toggle_goal_completed(self, goal_id):
         with self._conn() as conn:
             cursor = conn.cursor()
-            from datetime import datetime
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             cursor.execute('''
                 UPDATE financial_goals SET is_completed = CASE WHEN is_completed = 0 THEN 1 ELSE 0 END, updated_at = ? WHERE id = ?
@@ -1248,9 +1243,42 @@ class Storage:
             cursor = conn.cursor()
             cursor.execute(query, params)
             rows = cursor.fetchall()
+            cursor.execute('''
+                SELECT description, category, acceptance, created_at
+                FROM category_feedback
+                WHERE description IS NOT NULL AND TRIM(description) <> ''
+                  AND category IS NOT NULL AND TRIM(category) <> ''
+                ORDER BY created_at DESC, id DESC
+            ''')
+            feedback_rows = cursor.fetchall()
+            cursor.execute('''
+                SELECT pattern, match_type, tx_type, set_category
+                FROM rules
+                WHERE enabled = 1
+                ORDER BY priority DESC, id ASC
+            ''')
+            rule_rows = cursor.fetchall()
 
-        if not rows:
+        if not rows and not feedback_rows and not rule_rows:
             return empty
+
+        # Build description-level learned feedback maps:
+        # positive_feedback: user explicitly chose/corrected (desc -> category)
+        # negative_feedback: user explicitly rejected (desc -> category)
+        positive_feedback = []
+        exact_positive = set()
+        exact_negative = set()
+        for fb in feedback_rows:
+            fb_desc = (fb['description'] or '').strip().lower()
+            fb_cat = (fb['category'] or '').strip()
+            acc = int(fb['acceptance'] or 0)
+            if not fb_desc or not fb_cat or fb_cat == self.TRANSFER_CATEGORY:
+                continue
+            if acc > 0:
+                exact_positive.add((fb_desc, fb_cat))
+                positive_feedback.append((fb_desc, fb_cat, fb['description'], fb['created_at']))
+            elif acc < 0:
+                exact_negative.add((fb_desc, fb_cat))
 
         # Pre-tokenize each row once and compute document frequency per token: rare
         # words such as "grab" carry far more signal than common ones such as "đi".
@@ -1271,9 +1299,27 @@ class Storage:
                 int(row['occurrences'] or 1),
                 raw_desc,
                 row['last_date'],
+                False,
             ))
 
-        total_docs = len(rows)
+        # Also include positive user corrections as high-priority learned entries
+        # so a newly taught correction works immediately even if not in transactions yet
+        # or even if older transactions had a different category.
+        for fb_desc, fb_cat, raw_desc, created_at in positive_feedback:
+            tokens = self._tokenize_description(fb_desc)
+            for token in tokens:
+                df[token] = df.get(token, 0) + 1
+            prepared_rows.append((
+                fb_desc,
+                tokens,
+                fb_cat,
+                1,
+                raw_desc,
+                created_at,
+                True,
+            ))
+
+        total_docs = max(1, len(prepared_rows))
 
         def idf(token):
             count = df.get(token)
@@ -1284,7 +1330,32 @@ class Storage:
         # Keep the strongest past row per category so a pile of weak matches can
         # never outvote one really close match.
         best_by_category = {}
-        for past, past_tokens, category, occurrences, raw_desc, last_date in prepared_rows:
+
+        # 1. Explicit user Auto-Rules take highest priority when matched
+        for rule in rule_rows:
+            if rule['tx_type'] and tx_type and rule['tx_type'] != tx_type:
+                continue
+            pat = (rule['pattern'] or '').strip().lower()
+            rcat = (rule['set_category'] or '').strip()
+            if not pat or not rcat or rcat == self.TRANSFER_CATEGORY:
+                continue
+            mtype = rule['match_type'] or 'contains'
+            matched = (
+                (mtype == 'exact' and text == pat)
+                or (mtype == 'starts_with' and text.startswith(pat))
+                or (mtype == 'contains' and pat in text)
+            )
+            if matched and rcat not in best_by_category:
+                best_by_category[rcat] = {
+                    'score': 3.0,
+                    'similarity': 1.0,
+                    'matched_description': f"Luật: {rule['pattern']}",
+                    'occurrences': 1,
+                    'last_date': None,
+                }
+
+        # 2. Score historical transactions + user-taught corrections
+        for past, past_tokens, category, occurrences, raw_desc, last_date, is_learned in prepared_rows:
             if past == text:
                 similarity = 1.0
             else:
@@ -1307,11 +1378,22 @@ class Storage:
                 if text in past or past in text:
                     similarity = min(1.0, similarity + 0.2)
 
-            # A frequently reused description weighs up to twice a one-off entry
-            weight = 1.0 + min(occurrences, 50) / 50.0
+            if is_learned:
+                # Explicit user corrections carry strong weight so the app learns on the first fix
+                weight = 2.6 if past == text else 2.2
+            else:
+                # A frequently reused description weighs up to twice a one-off entry
+                weight = 1.0 + min(occurrences, 50) / 50.0
+
             base_score = similarity * weight
 
-            # Apply user feedback adjustment
+            # Description-specific rejection penalty: if the user rejected this exact (desc, category)
+            if (past, category) in exact_negative or (text, category) in exact_negative:
+                base_score *= 0.25
+            elif not is_learned and (text, category) in exact_positive:
+                base_score *= 1.35
+
+            # Apply category-level user feedback adjustment (backwards-compatible)
             feedback_adj = 1.0
             if user_feedback and category in user_feedback:
                 if user_feedback[category] == 1:  # accepted
@@ -1372,14 +1454,36 @@ class Storage:
             category: The suggested category
             accepted: True if user accepted, False if rejected
         """
+        clean_desc = str(description or '').strip()
+        clean_cat = str(category or '').strip()
+        if not clean_desc or not clean_cat or clean_cat == self.TRANSFER_CATEGORY:
+            return
         sign = 1 if accepted else -1
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         with self._conn() as conn:
             cursor = conn.cursor()
+            # Normalize case-insensitive duplicates for the same (description, category)
+            cursor.execute(
+                'DELETE FROM category_feedback WHERE LOWER(description) = LOWER(?) AND category = ?',
+                (clean_desc, clean_cat)
+            )
             cursor.execute('''
-                INSERT OR REPLACE INTO category_feedback (description, category, acceptance, created_at)
+                INSERT INTO category_feedback (description, category, acceptance, created_at)
                 VALUES (?, ?, ?, ?)
-            ''', (str(description).strip(), str(category), sign, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+            ''', (clean_desc, clean_cat, sign, now))
             conn.commit()
+
+    def record_category_correction(self, description, chosen_category, rejected_categories=None):
+        """Record that for `description`, the user chose `chosen_category` over `rejected_categories`."""
+        clean_desc = str(description or '').strip()
+        clean_chosen = str(chosen_category or '').strip()
+        if not clean_desc or not clean_chosen or clean_chosen == self.TRANSFER_CATEGORY:
+            return
+        self.record_category_feedback(clean_desc, clean_chosen, accepted=True)
+        for wrong in (rejected_categories or []):
+            clean_wrong = str(wrong or '').strip()
+            if clean_wrong and clean_wrong != clean_chosen and clean_wrong != self.TRANSFER_CATEGORY:
+                self.record_category_feedback(clean_desc, clean_wrong, accepted=False)
 
     def get_category_feedback(self):
         """Get all category feedback records from the database.

@@ -1,6 +1,6 @@
 from .storage import Storage
 from .models import Transaction, Budget
-from .security import VaultSecurity, VaultSecurityError
+from .security import VaultSecurity
 from datetime import datetime
 import csv
 import io

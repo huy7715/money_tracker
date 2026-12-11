@@ -7,6 +7,221 @@
  * 5. CSV / Bank Statement Importer
  */
 document.addEventListener('DOMContentLoaded', () => {
+    const dialog = document.getElementById('nearby-food-dialog');
+    if (!dialog) return;
+
+    const choice = document.getElementById('nearby-food-choice');
+    const area = document.getElementById('nearby-food-area');
+    const locate = document.getElementById('nearby-food-locate');
+    const status = document.getElementById('nearby-food-status');
+    const maps = document.getElementById('nearby-food-maps');
+    const form = document.getElementById('nearby-food-form');
+    const radius = document.getElementById('nearby-food-radius');
+    const price = document.getElementById('nearby-food-price');
+    const searchButton = document.getElementById('nearby-food-search');
+    const results = document.getElementById('nearby-food-results');
+    const list = document.getElementById('nearby-food-list');
+    const defaultStatus = status.textContent.trim();
+    const formatPrice = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' });
+    const formatDistance = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 1 });
+    const priceLabels = {
+        PRICE_LEVEL_FREE: 'Miễn phí',
+        PRICE_LEVEL_INEXPENSIVE: 'Bình dân',
+        PRICE_LEVEL_MODERATE: 'Tầm trung',
+        PRICE_LEVEL_EXPENSIVE: 'Cao',
+        PRICE_LEVEL_VERY_EXPENSIVE: 'Rất cao',
+    };
+    let coordinates = null;
+    let locationRequest = 0;
+    let searchRequest = null;
+
+    function updateMapsLink() {
+        const searchArea = area.value.trim() || (coordinates ? '' : dialog.dataset.defaultArea);
+        const url = new URL('https://www.google.com/maps/search/');
+        url.searchParams.set('api', '1');
+        url.searchParams.set('query', searchArea ? `${choice.value} ${searchArea}` : choice.value);
+        maps.href = url.href;
+    }
+
+    function clearResults() {
+        searchRequest?.abort();
+        searchRequest = null;
+        searchButton.disabled = false;
+        results.hidden = true;
+        list.replaceChildren();
+    }
+
+    function addAttribution(parent, label, uri) {
+        const link = document.createElement('a');
+        if (typeof uri === 'string' && uri.startsWith('https://')) {
+            link.href = uri;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = label;
+            parent.append(link);
+        } else {
+            parent.append(label);
+        }
+    }
+
+    function createPlaceCard(place) {
+        const card = document.createElement('li');
+        const title = document.createElement('a');
+        const placeUrl = new URL('https://www.google.com/maps/search/');
+        placeUrl.searchParams.set('api', '1');
+        placeUrl.searchParams.set('query', [place.name, place.address].filter(Boolean).join(', '));
+        placeUrl.searchParams.set('query_place_id', place.id);
+        title.href = placeUrl.href;
+        title.target = '_blank';
+        title.rel = 'noopener noreferrer';
+        title.textContent = place.name;
+        const heading = document.createElement('h3');
+        heading.append(title);
+        card.append(heading);
+
+        const address = document.createElement('p');
+        address.textContent = place.address;
+        const details = document.createElement('p');
+        const min = place.start_price != null ? formatPrice.format(place.start_price) : null;
+        const max = place.end_price != null ? formatPrice.format(place.end_price) : null;
+        const cost = max ? (min ? `${min} – ${max}` : `Dưới ${max}`)
+            : (min ? `Từ ${min}` : priceLabels[place.price_level] || 'Chưa có giá');
+        details.textContent = `${formatDistance.format(place.distance_km)} km · ${cost}`;
+        card.append(address, details);
+
+        if (place.photo_url) {
+            const figure = document.createElement('figure');
+            const photo = document.createElement('img');
+            photo.alt = `Ảnh của ${place.name}`;
+            photo.loading = 'lazy';
+            photo.referrerPolicy = 'no-referrer';
+            photo.addEventListener('error', () => figure.remove(), { once: true });
+            photo.src = place.photo_url;
+            figure.append(photo);
+            if (place.photo_authors?.length) {
+                const credit = document.createElement('figcaption');
+                credit.append('Ảnh: ');
+                place.photo_authors.forEach((author, index) => {
+                    if (index) credit.append(' · ');
+                    addAttribution(credit, author.displayName || 'Tác giả', author.uri);
+                });
+                figure.append(credit);
+            }
+            card.prepend(figure);
+        }
+        for (const provider of place.attributions || []) {
+            const credit = document.createElement('small');
+            addAttribution(credit, provider.provider, provider.providerUri);
+            card.append(credit);
+        }
+        return card;
+    }
+
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        clearResults();
+        const controller = new AbortController();
+        searchRequest = controller;
+        searchButton.disabled = true;
+        status.textContent = 'Đang tìm quán…';
+        try {
+            const response = await fetch('/api/nearby-food', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    dish: choice.value,
+                    address: area.value.trim(),
+                    coordinates,
+                    radius_km: radius.valueAsNumber,
+                    max_price: price.value === '' ? null : price.valueAsNumber,
+                }),
+                signal: controller.signal,
+            });
+            const data = await response.json();
+            if (controller.signal.aborted) return;
+            if (!response.ok) {
+                status.textContent = data.error || 'Không tải được danh sách quán.';
+                return;
+            }
+            if (!data.places.length) {
+                status.textContent = 'Không thấy quán phù hợp. Thử tăng bán kính, bỏ giới hạn giá hoặc chọn món khác.';
+                return;
+            }
+            list.replaceChildren(...data.places.map(createPlaceCard));
+            results.hidden = false;
+            const originText = data.matched_address ? ` quanh ${data.matched_address}` : '';
+            status.textContent = `Tìm thấy ${data.places.length} quán${originText}.`;
+        } catch {
+            if (!controller.signal.aborted) status.textContent = 'Không tải được danh sách quán. Hãy thử lại.';
+        } finally {
+            if (searchRequest === controller) {
+                searchRequest = null;
+                searchButton.disabled = false;
+            }
+        }
+    });
+
+    document.getElementById('open-nearby-food').addEventListener('click', () => dialog.showModal());
+    choice.addEventListener('change', updateMapsLink);
+    form.addEventListener('input', () => {
+        clearResults();
+        if (coordinates) status.textContent = 'Đang dùng vị trí hiện tại.';
+        else if (!area.value.trim()) status.textContent = defaultStatus;
+    });
+    document.getElementById('nearby-food-suggest').addEventListener('click', () => {
+        const dishes = Array.from(choice.options).slice(1).filter(option => option.value !== choice.value);
+        choice.value = dishes[Math.floor(Math.random() * dishes.length)].value;
+        choice.dispatchEvent(new Event('input', { bubbles: true }));
+        updateMapsLink();
+    });
+
+    function clearDeviceLocation() {
+        locationRequest += 1;
+        coordinates = null;
+        locate.disabled = false;
+        status.textContent = area.value.trim() ? 'Đang dùng khu vực bạn nhập.' : defaultStatus;
+        updateMapsLink();
+    }
+
+    area.addEventListener('input', clearDeviceLocation);
+    dialog.addEventListener('close', () => {
+        clearDeviceLocation();
+        clearResults();
+    });
+
+    locate.addEventListener('click', () => {
+        if (!window.isSecureContext || !navigator.geolocation) {
+            status.textContent = 'Không thể lấy vị trí tại đây. Hãy nhập khu vực hoặc dùng vị trí trong Google Maps.';
+            return;
+        }
+
+        const request = ++locationRequest;
+        coordinates = null;
+        clearResults();
+        updateMapsLink();
+        locate.disabled = true;
+        status.textContent = 'Đang lấy vị trí…';
+        navigator.geolocation.getCurrentPosition(({ coords }) => {
+            if (request !== locationRequest || !dialog.open) return;
+            area.value = '';
+            coordinates = { latitude: Number(coords.latitude.toFixed(5)), longitude: Number(coords.longitude.toFixed(5)) };
+            clearResults();
+            updateMapsLink();
+            status.textContent = 'Đang dùng vị trí hiện tại.';
+            locate.disabled = false;
+        }, error => {
+            if (request !== locationRequest || !dialog.open) return;
+            status.textContent = error.code === 1
+                ? 'Chưa được cấp quyền vị trí. Hãy nhập khu vực hoặc dùng vị trí trong Google Maps.'
+                : 'Không lấy được vị trí. Hãy thử lại hoặc nhập khu vực.';
+            locate.disabled = false;
+        }, { timeout: 8000, maximumAge: 60000 });
+    });
+
+    updateMapsLink();
+});
+
+document.addEventListener('DOMContentLoaded', () => {
     const fmt = new Intl.NumberFormat('vi-VN');
     const formatVND = (v) => fmt.format(Math.round(Number(v || 0)));
     const toast = (msg, type = 'success') => {
@@ -573,6 +788,325 @@ document.addEventListener('DOMContentLoaded', () => {
     if (txList && typeof MutationObserver !== 'undefined') {
         new MutationObserver(syncTxExpandButton).observe(txList, { childList: true });
         syncTxExpandButton();
+    }
+
+    // ========== 7. PWA REGISTRATION, INSTALL PROMPT & MOBILE CONNECT ==========
+    let swReadyState = 'checking'; // 'ready' | 'insecure' | 'unsupported' | 'failed'
+    if (!window.isSecureContext) {
+        swReadyState = 'insecure';
+    } else if ('serviceWorker' in navigator) {
+        window.addEventListener('load', async () => {
+            try {
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+                swReadyState = reg.active ? 'ready' : 'installing';
+                updateOfflineBanner();
+            } catch (err) {
+                console.warn('SW register failed:', err);
+                swReadyState = 'failed';
+                updateOfflineBanner();
+            }
+        });
+    } else {
+        swReadyState = 'unsupported';
+    }
+
+    let deferredInstallPrompt = null;
+    const pwaInstallBtn = document.getElementById('pwa-install-btn');
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        if (pwaInstallBtn) pwaInstallBtn.style.display = 'block';
+    });
+
+    pwaInstallBtn?.addEventListener('click', async (e) => {
+        e.preventDefault();
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice && choice.outcome === 'accepted') {
+            toast('Đang cài Money Tracker lên màn hình chính!', 'success');
+        }
+        deferredInstallPrompt = null;
+        pwaInstallBtn.style.display = 'none';
+    });
+
+    // Mobile Connect QR Modal
+    const mobileModal = document.getElementById('mobile-connect-modal');
+    document.getElementById('open-mobile-connect-btn')?.addEventListener('click', async (e) => {
+        e.preventDefault();
+        if (mobileModal) mobileModal.style.display = 'block';
+        const urlInput = document.getElementById('mobile-lan-url');
+        const qrImg = document.getElementById('mobile-qr-img');
+        const tsBox = document.getElementById('mobile-tailscale-box');
+        const tsUrl = document.getElementById('mobile-tailscale-url');
+        try {
+            const res = await fetch('/api/network-info');
+            const info = await res.json();
+            const targetUrl = info.lan_url || window.location.origin;
+            if (urlInput) urlInput.value = targetUrl;
+            if (qrImg && targetUrl) {
+                qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(targetUrl)}`;
+                qrImg.style.display = 'block';
+            }
+            if (info.tailscale_url && tsBox && tsUrl) {
+                tsUrl.textContent = info.tailscale_url;
+                tsBox.style.display = 'block';
+            }
+        } catch (err) {
+            if (urlInput) urlInput.value = window.location.origin;
+        }
+    });
+    document.getElementById('close-mobile-connect-btn')?.addEventListener('click', () => {
+        if (mobileModal) mobileModal.style.display = 'none';
+    });
+    mobileModal?.addEventListener('click', (e) => {
+        if (e.target === mobileModal) mobileModal.style.display = 'none';
+    });
+    document.getElementById('copy-mobile-url-btn')?.addEventListener('click', async () => {
+        const val = document.getElementById('mobile-lan-url')?.value;
+        if (!val) return;
+        try {
+            await navigator.clipboard.writeText(val);
+            toast('Đã sao chép đường dẫn!', 'success');
+        } catch {
+            document.getElementById('mobile-lan-url')?.select();
+            document.execCommand('copy');
+            toast('Đã sao chép đường dẫn!', 'success');
+        }
+    });
+
+    // Mobile Bottom Navigation active state + quick focus
+    document.querySelectorAll('.mobile-bottom-nav .mbn-item').forEach(link => {
+        link.addEventListener('click', () => {
+            document.querySelectorAll('.mobile-bottom-nav .mbn-item').forEach(i => i.classList.remove('active'));
+            link.classList.add('active');
+            if (link.dataset.target === 'sec-add-tx') {
+                setTimeout(() => document.getElementById('amount')?.focus({ preventScroll: true }), 350);
+            }
+        });
+    });
+
+    // ========== 8. OFFLINE QUEUE & AUTO-SYNC TO PC ==========
+    const OFFLINE_QUEUE_KEY = 'mt_offline_queue_v1';
+    const DASHBOARD_CACHE_KEY = 'mt_cache_dashboard_v1';
+    const ASSETS_CACHE_KEY = 'mt_cache_assets_v1';
+
+    let isPcOffline = false;
+    let isSyncingQueue = false;
+
+    const readJsonLS = (key, fallback) => {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch {
+            return fallback;
+        }
+    };
+
+    const writeJsonLS = (key, value) => {
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (err) {
+            console.warn('localStorage write skipped:', err);
+        }
+    };
+
+    function formatNowSql() {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    }
+
+    function updateOfflineBanner() {
+        const banner = document.getElementById('offline-sync-banner');
+        const statusEl = document.getElementById('offline-sync-status');
+        const btn = document.getElementById('offline-sync-now-btn');
+        if (!banner || !statusEl) return;
+
+        const queue = mtOffline.getQueue();
+        const isMobileLan = window.innerWidth <= 768 && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost';
+
+        if (!isPcOffline && queue.length === 0) {
+            if (isMobileLan && swReadyState === 'insecure') {
+                banner.style.display = 'flex';
+                banner.classList.add('is-offline');
+                banner.classList.remove('has-pending');
+                statusEl.textContent = `Chưa bật Offline trên Chrome ĐT: mở chrome://flags/#unsafely-treat-insecure-origin-as-secure, nhập ${location.origin} → Enabled → Relaunch`;
+                if (btn) btn.style.display = 'none';
+                return;
+            }
+            banner.style.display = 'none';
+            return;
+        }
+        if (btn) btn.style.display = '';
+
+        banner.style.display = 'flex';
+        banner.classList.toggle('is-offline', isPcOffline);
+        banner.classList.toggle('has-pending', !isPcOffline && queue.length > 0);
+
+        if (isPcOffline) {
+            statusEl.textContent = queue.length > 0
+                ? `Chế độ Offline (PC đang tắt) · Có ${queue.length} giao dịch lưu tạm chờ đồng bộ`
+                : 'Chế độ Offline (PC đang tắt) · Bạn vẫn có thể thêm giao dịch lưu tạm trên máy này';
+            if (btn) btn.textContent = isSyncingQueue ? 'Đang thử...' : 'Thử kết nối & Đồng bộ';
+        } else {
+            statusEl.textContent = `Đã kết nối PC · Có ${queue.length} giao dịch lưu tạm sẵn sàng đồng bộ`;
+            if (btn) btn.textContent = isSyncingQueue ? 'Đang đồng bộ...' : `Đồng bộ ngay (${queue.length})`;
+        }
+    }
+
+    const mtOffline = {
+        getQueue() {
+            const q = readJsonLS(OFFLINE_QUEUE_KEY, []);
+            return Array.isArray(q) ? q : [];
+        },
+        enqueue(txData) {
+            const queue = this.getQueue();
+            const item = {
+                client_id: 'off_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                amount: Number(txData.amount || 0),
+                category: txData.category || 'Other',
+                type: txData.type || 'expense',
+                description: txData.description || '',
+                date: txData.date ? txData.date.replace('T', ' ') : formatNowSql(),
+                asset_id: txData.asset_id || '',
+                tags: txData.tags || '',
+                _offline: true
+            };
+            queue.unshift(item);
+            writeJsonLS(OFFLINE_QUEUE_KEY, queue);
+            updateOfflineBanner();
+            window.dispatchEvent(new CustomEvent('mt:offline-queue-changed'));
+            return item;
+        },
+        removeQueued(clientId) {
+            const queue = this.getQueue().filter(item => item.client_id !== clientId);
+            writeJsonLS(OFFLINE_QUEUE_KEY, queue);
+            updateOfflineBanner();
+            window.dispatchEvent(new CustomEvent('mt:offline-queue-changed'));
+        },
+        saveDashboardCache(data) {
+            writeJsonLS(DASHBOARD_CACHE_KEY, { savedAt: Date.now(), data });
+        },
+        getDashboardCache() {
+            const entry = readJsonLS(DASHBOARD_CACHE_KEY, null);
+            return entry ? entry.data : null;
+        },
+        saveAssetsCache(assets) {
+            writeJsonLS(ASSETS_CACHE_KEY, assets);
+        },
+        getAssetsCache() {
+            return readJsonLS(ASSETS_CACHE_KEY, []);
+        },
+        setOfflineState(offline) {
+            isPcOffline = Boolean(offline);
+            updateOfflineBanner();
+        },
+        isOffline() {
+            return isPcOffline;
+        },
+        async pingPc(timeoutMs = 2500) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+                const res = await fetch('/health', { cache: 'no-store', signal: ctrl.signal });
+                clearTimeout(timer);
+                return res.ok;
+            } catch {
+                clearTimeout(timer);
+                return false;
+            }
+        },
+        async syncNow(silent = false) {
+            if (isSyncingQueue) return false;
+            isSyncingQueue = true;
+            updateOfflineBanner();
+
+            try {
+                const reachable = await this.pingPc(3000);
+                if (!reachable) {
+                    isPcOffline = true;
+                    if (!silent) {
+                        toast('Chưa kết nối được PC — hãy bật Money Tracker trên PC cùng Wi-Fi rồi bấm thử lại!', 'warning');
+                    }
+                    return false;
+                }
+
+                isPcOffline = false;
+                const queue = this.getQueue();
+                if (!queue.length) {
+                    updateOfflineBanner();
+                    if (!silent) {
+                        toast('Đã kết nối lại PC! Không có giao dịch chờ đồng bộ.', 'success');
+                    }
+                    window.mtRefreshData?.();
+                    return true;
+                }
+
+                // Sync oldest first so order matches actual spending sequence
+                const ordered = queue.slice().reverse();
+                let synced = 0;
+                for (const item of ordered) {
+                    const res = await fetch('/add', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            client_id: item.client_id,
+                            amount: item.amount,
+                            category: item.category,
+                            type: item.type,
+                            description: item.description,
+                            date: item.date,
+                            asset_id: item.asset_id,
+                            tags: item.tags
+                        })
+                    });
+                    if (!res.ok) {
+                        throw new Error(`HTTP ${res.status}`);
+                    }
+                    // Immediately pop synced item so retries never duplicate
+                    const remaining = this.getQueue().filter(q => q.client_id !== item.client_id);
+                    writeJsonLS(OFFLINE_QUEUE_KEY, remaining);
+                    synced++;
+                }
+
+                toast(`Đã đồng bộ thành công ${synced} giao dịch về PC!`, 'success');
+                updateOfflineBanner();
+                window.mtRefreshData?.();
+                return true;
+            } catch (err) {
+                console.error('Offline sync error:', err);
+                if (!silent) toast('Đồng bộ chưa xong, sẽ tự thử lại khi PC ổn định.', 'warning');
+                return false;
+            } finally {
+                isSyncingQueue = false;
+                updateOfflineBanner();
+            }
+        }
+    };
+
+    window.mtOffline = mtOffline;
+
+    document.getElementById('offline-sync-now-btn')?.addEventListener('click', () => {
+        mtOffline.syncNow(false);
+    });
+
+    // Auto-sync when phone reconnects Wi-Fi or returns to the app after PC turns on
+    window.addEventListener('online', () => {
+        if (mtOffline.getQueue().length > 0 || isPcOffline) {
+            mtOffline.syncNow(true);
+        }
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && (mtOffline.getQueue().length > 0 || isPcOffline)) {
+            mtOffline.syncNow(true);
+        }
+    });
+
+    updateOfflineBanner();
+    if (mtOffline.getQueue().length > 0) {
+        setTimeout(() => mtOffline.syncNow(true), 1200);
     }
 
     // Initial load & stay in sync on data refresh

@@ -2746,6 +2746,145 @@ html {
     transform: translateY(-1px);
 }
 
+.nearby-food-trigger {
+    width: fit-content;
+    margin-top: 0.85rem;
+    padding: 0.55rem 0.9rem;
+    font-size: 0.9rem;
+}
+
+.nearby-food-dialog {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: min(39rem, calc(100% - 2rem));
+    max-height: calc(100% - 2rem);
+    padding: 1.25rem;
+    border: 1px solid #e5e7eb;
+    border-radius: 1rem;
+    background: #fff;
+    color: var(--text-primary);
+}
+
+.nearby-food-dialog[open] {
+    display: grid;
+    gap: 1rem;
+}
+
+.nearby-food-form {
+    display: grid;
+    gap: 0.85rem;
+}
+
+.nearby-food-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+}
+
+.nearby-food-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: 0.75rem;
+    margin-top: 0.45rem;
+    list-style: none;
+}
+
+.nearby-food-list li {
+    min-width: 0;
+    padding: 0.8rem;
+    border: 1px solid #e5e7eb;
+    border-radius: 0.75rem;
+    overflow-wrap: anywhere;
+}
+
+.nearby-food-list h3 {
+    margin-bottom: 0.2rem;
+    font-size: 1rem;
+}
+
+.nearby-food-list img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: 0.4rem;
+}
+
+.nearby-food-list figure {
+    margin-bottom: 0.5rem;
+}
+
+.nearby-food-list p,
+.nearby-food-list figcaption,
+.nearby-food-privacy {
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+}
+
+.nearby-food-attribution {
+    color: #5e5e5e;
+    font: 400 0.875rem Roboto, sans-serif;
+    white-space: nowrap;
+}
+
+.nearby-food-dialog::backdrop {
+    background: rgba(31, 41, 55, 0.5);
+}
+
+.nearby-food-heading,
+.nearby-food-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.nearby-food-heading h2 {
+    font-size: 1.25rem;
+}
+
+.nearby-food-row select {
+    min-width: 0;
+}
+
+.nearby-food-secondary {
+    width: auto;
+    flex-shrink: 0;
+    padding: 0.6rem 0.75rem;
+    background: #eef2ff;
+    color: var(--primary-hover);
+    font-size: 0.875rem;
+}
+
+.nearby-food-secondary:hover {
+    background: #e0e7ff;
+    box-shadow: none;
+}
+
+.nearby-food-locate {
+    margin-top: 0.5rem;
+}
+
+.nearby-food-status {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.nearby-food-maps {
+    padding: 0.75rem;
+    border-radius: 0.75rem;
+    background: var(--primary);
+    color: #fff;
+    text-align: center;
+    text-decoration: none;
+    font-weight: 600;
+}
+
+.nearby-food-maps:hover {
+    background: var(--primary-hover);
+}
+
 .tx-form-compact .tx-form-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2826,4 +2965,236 @@ html {
 
 .tx-expand-btn:hover {
     background: rgba(99, 102, 241, 0.16) !important;
+}
+
+
+/* ========== Mobile PWA & Android App Polish ========== */
+.mobile-bottom-nav {
+    display: none;
+}
+
+@media (max-width: 768px) {
+    html, body {
+        overflow-x: hidden;
+        max-width: 100vw;
+    }
+
+    body {
+        padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    }
+
+    /* Prevent Chrome/Safari mobile auto-zoom on inputs */
+    input, select, textarea {
+        font-size: 16px !important;
+    }
+
+    /* Put Main content (Add Transaction + List) FIRST on mobile, sidebars below */
+    .app-layout {
+        display: flex !important;
+        flex-direction: column !important;
+        padding: 0.75rem !important;
+        gap: 1rem !important;
+    }
+
+    .app-layout > .container {
+        order: 1;
+        width: 100% !important;
+        max-width: 100% !important;
+        padding: 0 !important;
+    }
+
+    .app-layout > .left-sidebar {
+        order: 2;
+        width: 100% !important;
+        position: static !important;
+    }
+
+    .app-layout > .right-sidebar {
+        order: 3;
+        width: 100% !important;
+        position: static !important;
+    }
+
+    .quick-jump-nav {
+        display: none;
+    }
+
+    .filter-chips {
+        flex-wrap: nowrap !important;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 0.35rem;
+    }
+
+    .filter-chip {
+        flex-shrink: 0;
+        min-height: 38px;
+    }
+
+    .transaction-item {
+        flex-direction: column;
+        align-items: stretch !important;
+        gap: 0.5rem;
+    }
+
+    .transaction-item .right-section {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+    }
+
+    .mobile-bottom-nav {
+        display: flex;
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        z-index: 950;
+        background: rgba(255, 255, 255, 0.94);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border-top: 1px solid rgba(229, 231, 235, 0.95);
+        box-shadow: 0 -4px 18px rgba(15, 23, 42, 0.08);
+        padding: 0.45rem 0.25rem calc(0.45rem + env(safe-area-inset-bottom, 0px));
+        justify-content: space-around;
+        align-items: center;
+    }
+
+    .mobile-bottom-nav .mbn-item {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.2rem;
+        text-decoration: none;
+        color: #6b7280;
+        font-size: 0.72rem;
+        font-weight: 600;
+        min-width: 56px;
+        min-height: 44px;
+        border-radius: 0.65rem;
+        transition: color 0.15s ease, background 0.15s ease;
+    }
+
+    .mobile-bottom-nav .mbn-item i {
+        font-size: 1.15rem;
+    }
+
+    .mobile-bottom-nav .mbn-item.active,
+    .mobile-bottom-nav .mbn-item:active {
+        color: #4f46e5;
+        background: rgba(99, 102, 241, 0.1);
+    }
+
+    /* Hide desktop cursor glow on touch devices */
+    #cursor-glow {
+        display: none !important;
+    }
+}
+
+
+/* ========== Offline Sync Banner & Pending Transaction Items ========== */
+.offline-sync-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+    border-radius: 0.9rem;
+    font-size: 0.86rem;
+    font-weight: 600;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.12);
+}
+
+.offline-sync-banner.has-pending {
+    background: #ecfdf5;
+    color: #065f46;
+    border-color: #6ee7b7;
+}
+
+.offline-sync-banner .osb-btn {
+    width: auto !important;
+    padding: 0.45rem 0.95rem !important;
+    font-size: 0.82rem !important;
+    font-weight: 700 !important;
+    border-radius: 0.55rem !important;
+    border: none;
+    cursor: pointer;
+    background: #d97706;
+    color: white;
+}
+
+.offline-sync-banner.has-pending .osb-btn {
+    background: #10b981;
+}
+
+.transaction-item.is-offline-pending {
+    border: 1.5px dashed #f59e0b !important;
+    background: rgba(254, 243, 199, 0.45) !important;
+}
+
+.offline-pending-badge {
+    display: inline-block;
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background: #fef3c7;
+    color: #b45309;
+    border: 1px solid #fbbf24;
+    margin-left: 0.35rem;
+}
+
+
+/* ========== Mobile Performance Mode (eliminates Android blur/repaint lag) ========== */
+button, input, select, a {
+    touch-action: manipulation;
+}
+
+button:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
+@media (max-width: 768px) {
+    body {
+        background-attachment: scroll !important;
+    }
+
+    /* Removing stacked backdrop-filter blurs on mobile prevents 15fps keyboard/scroll lag */
+    *, *::before, *::after {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+    }
+
+    .sidebar,
+    section,
+    .net-worth-section,
+    .modal-content,
+    .mobile-bottom-nav {
+        background: rgba(255, 255, 255, 0.97) !important;
+        animation: none !important;
+        opacity: 1 !important;
+        transform: none !important;
+    }
+
+    .budget-manager-section {
+        background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
+    }
+
+    .assets-overview {
+        background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%) !important;
+    }
+
+    .goals-showcase,
+    .goals-showcase * {
+        animation: none !important;
+    }
 }

@@ -72,8 +72,10 @@ document.addEventListener('DOMContentLoaded', () => {
             (EL.diaryContent && EL.diaryContent.contains(document.activeElement));
     };
 
-    // --- Socket.IO Real-time Sync (coalesced to prevent duplicate refresh storms) ---
-    const socket = io();
+    // --- Socket.IO Real-time Sync (coalesced; graceful fallback on WSGI hosts without WebSockets) ---
+    const socket = typeof io === 'function'
+        ? io({ reconnectionAttempts: 3, reconnectionDelay: 2000, timeout: 5000 })
+        : { on: () => {} };
     let lastLocalRefreshAt = 0;
     let socketRefreshTimer = null;
     socket.on('data_updated', (data) => {
@@ -120,9 +122,6 @@ document.addEventListener('DOMContentLoaded', () => {
         saveDiaryBtn: document.getElementById('save-diary-btn'),
         diaryHistoryList: document.getElementById('diary-history-list'),
         noteSearch: document.getElementById('note-search'),
-        bgBtn: document.getElementById('bg-btn'),
-        resetBgBtn: document.getElementById('reset-bg-btn'),
-        bgInput: document.getElementById('bg-input'),
         assetsLoading: document.getElementById('assets-loading'),
         assetsContent: document.getElementById('assets-content'),
         assetCash: document.getElementById('asset-cash'),
@@ -185,9 +184,9 @@ document.addEventListener('DOMContentLoaded', () => {
         deleteGoalBtn: document.getElementById('delete-goal-btn')
     };
 
-    // --- Interactive Cursor Glow (1 rAF per frame, GPU-composited) ---
+    // --- Interactive Cursor Glow (desktop pointer only — skip on mobile touch devices) ---
     const glow = document.getElementById('cursor-glow');
-    if (glow) {
+    if (glow && window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
         let glowRaf = 0;
         let glowX = 0;
         let glowY = 0;
@@ -222,6 +221,16 @@ document.addEventListener('DOMContentLoaded', () => {
             if (editBtn) {
                 const d = editBtn.dataset;
                 window.editTransaction(d.id, d.amount, d.category, d.type, d.description, d.date, d.tags || '');
+                return;
+            }
+
+            const deleteOfflineBtn = e.target.closest('.delete-offline-btn');
+            if (deleteOfflineBtn) {
+                const clientId = deleteOfflineBtn.dataset.clientId;
+                if (clientId && window.mtOffline) {
+                    window.mtOffline.removeQueued(clientId);
+                    showToast('Đã xóa giao dịch lưu tạm', 'info');
+                }
                 return;
             }
 
@@ -398,7 +407,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Accept "×"/"÷" everywhere, and "x" as multiplication only when between operands
         // (preserves Vietnamese unit "xị"/"xi" such as "2xị5")
         expr = expr.replace(/×/g, '*').replace(/÷/g, '/');
-        expr = expr.replace(/(?<=\d|[a-zđ₫)])x(?=\d|\()/gi, '*');
+        expr = expr.replace(/(\d|[a-zđ₫)])x(?=\d|\()/gi, '$1*');
 
         // No operators -> behave as single amount parser
         if (!AMOUNT_OPERATOR_REGEX.test(expr)) {
@@ -568,29 +577,41 @@ document.addEventListener('DOMContentLoaded', () => {
             .filter((value) => value);
     };
 
-    // Tell the backend which suggestion the user accepted/rejected so it can learn
-    const sendCategoryFeedback = (description, category, accepted) => {
+    // Tell the backend which category the user chose (and which wrong suggestions were overridden)
+    const sendCategoryFeedback = (description, category, accepted, rejectedCategories = null) => {
         if (!description || !category) return;
+        const payload = { description, category, accepted };
+        if (Array.isArray(rejectedCategories) && rejectedCategories.length) {
+            payload.rejected_categories = rejectedCategories;
+        }
         fetch('/api/category-feedback', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ description, category, accepted })
+            body: JSON.stringify(payload)
         }).catch((error) => console.error('Category feedback failed:', error));
     };
 
     if (EL.category) {
         EL.category.addEventListener('change', () => {
-            // The user picked a category themselves -> learn from it, stop overriding
-            if (lastCategorySuggestion) {
-                const picked = EL.category.value;
-                const offered = lastCategorySuggestion.categories.map((item) => item.category);
-                if (picked) {
-                    sendCategoryFeedback(
-                        lastCategorySuggestion.description,
-                        picked,
-                        offered.includes(picked)
-                    );
+            const picked = EL.category.value;
+            const currentDesc = EL.description ? EL.description.value.trim() : '';
+            const feedbackDesc = (lastCategorySuggestion && lastCategorySuggestion.description) || currentDesc;
+
+            if (picked && feedbackDesc && feedbackDesc.length >= 2) {
+                const offered = lastCategorySuggestion
+                    ? lastCategorySuggestion.categories.map((item) => item.category)
+                    : [];
+                // If user overrode the top wrong suggestion, mark the wrong one(s) rejected
+                // and mark the user's chosen category as ACCEPTED so the app learns immediately!
+                const rejected = offered.filter((cat) => cat !== picked);
+                sendCategoryFeedback(feedbackDesc, picked, true, rejected);
+                categoryManuallyChosen = true;
+                lastCategorySuggestion = null;
+                if (EL.categorySuggestion) {
+                    EL.categorySuggestion.textContent =
+                        `🧠 Đã học: "${feedbackDesc}" → ${categoryLabel(picked)} (lần sau sẽ tự gợi ý đúng)`;
                 }
+                return;
             }
             categoryManuallyChosen = true;
             clearCategorySuggestion();
@@ -639,17 +660,23 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     };
 
+    let suggestController = null;
     const requestCategorySuggestion = debounce(async () => {
         if (!EL.description || !EL.category || categoryManuallyChosen) return;
+        if (window.mtOffline && window.mtOffline.isOffline()) return;
         const text = EL.description.value.trim();
         if (text.length < 2) {
             clearCategorySuggestion();
             return;
         }
 
+        if (suggestController) suggestController.abort();
+        suggestController = new AbortController();
         try {
             const params = new URLSearchParams({ q: text, type: EL.type ? EL.type.value : '' });
-            const response = await fetch(`/api/suggest-category?${params.toString()}`);
+            const response = await fetch(`/api/suggest-category?${params.toString()}`, {
+                signal: suggestController.signal
+            });
             const data = await response.json();
             if (!data || !data.success) return;
 
@@ -682,23 +709,54 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 350);
 
     if (EL.description) {
-        EL.description.addEventListener('input', requestCategorySuggestion);
+        EL.description.addEventListener('input', () => {
+            // When user edits/clears description, re-enable live suggestion if category wasn't locked for this note
+            if (!EL.description.value.trim()) {
+                categoryManuallyChosen = false;
+                clearCategorySuggestion();
+                return;
+            }
+            requestCategorySuggestion();
+        });
+    }
+    if (EL.type) {
+        EL.type.addEventListener('change', () => {
+            if (!categoryManuallyChosen && EL.description && EL.description.value.trim().length >= 2) {
+                requestCategorySuggestion();
+            }
+        });
     }
 
 
-    // Add Transaction
+    // Add Transaction (with strict anti-duplicate submit lock + instant offline save)
+    let isSubmittingTx = false;
     EL.form.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (isSubmittingTx) return;
 
         const category = EL.category.value;
         const type = EL.type.value;
         const description = EL.description.value;
-        const assetId = EL.assetSelect.value; // New
+        const assetId = EL.assetSelect.value;
 
         let amountIndex = getFullAmount(EL.amount);
+        if (!amountIndex || amountIndex <= 0 || !category) {
+            showToast('Vui lòng nhập số tiền và chọn danh mục', 'warning');
+            return;
+        }
+
+        isSubmittingTx = true;
+        const submitBtn = EL.form.querySelector('button[type="submit"]');
+        const originalBtnText = submitBtn ? submitBtn.textContent : 'Thêm giao dịch';
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Đang lưu...';
+        }
 
         const txTagsInput = document.getElementById('tx-tags');
+        const clientId = 'tx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
         const data = {
+            client_id: clientId,
             amount: amountIndex,
             category: category,
             type: type,
@@ -709,16 +767,35 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         try {
-            const response = await fetch('/add', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(data)
-            });
+            // Fast path: if PC is already known offline, queue immediately (0 ms delay!)
+            if (window.mtOffline && window.mtOffline.isOffline()) {
+                window.mtOffline.enqueue(data);
+                EL.form.reset();
+                categoryManuallyChosen = false;
+                clearCategorySuggestion();
+                showToast('PC đang tắt — đã lưu tạm trên điện thoại!', 'warning', 3000);
+                return;
+            }
+
+            const addCtrl = new AbortController();
+            const addTimer = setTimeout(() => addCtrl.abort(), 3500);
+            let response;
+            try {
+                response = await fetch('/add', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(data),
+                    signal: addCtrl.signal
+                });
+            } finally {
+                clearTimeout(addTimer);
+            }
 
             if (response.ok) {
                 EL.form.reset();
                 categoryManuallyChosen = false;
                 clearCategorySuggestion();
+                window.mtOffline?.setOfflineState(false);
                 showToast('Đã thêm giao dịch thành công!', 'success');
                 const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
                 fetchData(selectedMonth);
@@ -726,8 +803,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 showToast('Không thể thêm giao dịch', 'error');
             }
         } catch (error) {
-            console.error('Error:', error);
-            showToast('Đã xảy ra lỗi', 'error');
+            // PC is offline / unreachable -> save safely to local offline queue on the phone!
+            if (window.mtOffline && amountIndex > 0 && category) {
+                window.mtOffline.setOfflineState(true);
+                window.mtOffline.enqueue(data);
+                EL.form.reset();
+                categoryManuallyChosen = false;
+                clearCategorySuggestion();
+                showToast('PC đang tắt — đã lưu tạm trên điện thoại (tự đồng bộ khi bật PC)!', 'warning', 3500);
+            } else {
+                console.error('Error:', error);
+                showToast('Đã xảy ra lỗi kết nối', 'error');
+            }
+        } finally {
+            isSubmittingTx = false;
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalBtnText;
+            }
         }
     });
 
@@ -973,10 +1066,18 @@ document.addEventListener('DOMContentLoaded', () => {
             .replace(/'/g, '&#39;');
     }
 
+    let lastServerRows = [];
+
     function renderTransactionList(transactions, emptyHint = 'Thêm giao dịch bằng form bên trên để bắt đầu!') {
         if (!EL.transactionList) return;
+        lastServerRows = Array.isArray(transactions) ? transactions : [];
 
-        if (!transactions || transactions.length === 0) {
+        const pendingOffline = window.mtOffline ? window.mtOffline.getQueue() : [];
+        const combined = pendingOffline.length
+            ? [...pendingOffline, ...lastServerRows]
+            : lastServerRows;
+
+        if (!combined || combined.length === 0) {
             EL.transactionList.innerHTML = `
                 <div class="empty-state">
                     <div class="empty-state-icon">📋</div>
@@ -988,50 +1089,134 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const now = new Date();
-        const htmlParts = new Array(transactions.length);
-        for (let i = 0; i < transactions.length; i++) {
-            const t = transactions[i];
+        const htmlParts = new Array(combined.length);
+        for (let i = 0; i < combined.length; i++) {
+            const t = combined[i];
+            const isOffline = Boolean(t._offline);
             const description = t.description ? escapeHtml(t.description) : '';
             const safeCategory = escapeHtml(t.category);
-            const txTags = Array.isArray(t.tags) ? t.tags : [];
+            const txTags = Array.isArray(t.tags)
+                ? t.tags
+                : (typeof t.tags === 'string' && t.tags.trim()
+                    ? t.tags.split(',').map(s => s.trim()).filter(Boolean)
+                    : []);
             const tagsAttr = escapeHtml(txTags.join(', '));
             const tagsHtml = txTags.length
                 ? `<div class="tx-tags">${txTags.map(tg => `<span class="tx-tag-pill">#${escapeHtml(tg)}</span>`).join('')}</div>`
                 : '';
-            htmlParts[i] = `<li class="transaction-item ${t.type}">
-                <div class="tx-left-wrap">
-                    <input type="checkbox" class="tx-select-cb" data-id="${t.id}" aria-label="Chọn giao dịch">
-                    <div class="info">
-                        <span class="category">${safeCategory}</span>
-                        <span class="date">${formatRelativeDate(t.date, now)}</span>
-                        ${description ? `<span class="tx-description">${description}</span>` : ''}
-                        ${tagsHtml}
+
+            if (isOffline) {
+                htmlParts[i] = `<li class="transaction-item ${t.type} is-offline-pending">
+                    <div class="tx-left-wrap">
+                        <div class="info">
+                            <span class="category">${safeCategory}<span class="offline-pending-badge">Chờ đồng bộ</span></span>
+                            <span class="date">${formatRelativeDate(t.date, now)}</span>
+                            ${description ? `<span class="tx-description">${description}</span>` : ''}
+                            ${tagsHtml}
+                        </div>
                     </div>
-                </div>
-                <div class="right-section">
-                    <div class="amount">
-                        ${t.type === 'expense' ? '-' : '+'}${VND_FORMATTER.format(Number(t.amount || 0))} ₫
+                    <div class="right-section">
+                        <div class="amount">
+                            ${t.type === 'expense' ? '-' : '+'}${VND_FORMATTER.format(Number(t.amount || 0))} ₫
+                        </div>
+                        <div class="actions">
+                            <button class="delete-btn delete-offline-btn" data-client-id="${escapeHtml(t.client_id)}">
+                                <i class="fas fa-trash"></i> Xóa tạm
+                            </button>
+                        </div>
                     </div>
-                    <div class="actions">
-                        <button class="edit-btn"
-                            data-id="${t.id}"
-                            data-amount="${t.amount}"
-                            data-category="${safeCategory}"
-                            data-type="${t.type}"
-                            data-description="${description}"
-                            data-tags="${tagsAttr}"
-                            data-date="${t.date}">
-                            <i class="fas fa-edit"></i> Edit
-                        </button>
-                        <button class="delete-btn" data-id="${t.id}">
-                            <i class="fas fa-trash"></i> Delete
-                        </button>
+                </li>`;
+            } else {
+                htmlParts[i] = `<li class="transaction-item ${t.type}">
+                    <div class="tx-left-wrap">
+                        <input type="checkbox" class="tx-select-cb" data-id="${t.id}" aria-label="Chọn giao dịch">
+                        <div class="info">
+                            <span class="category">${safeCategory}</span>
+                            <span class="date">${formatRelativeDate(t.date, now)}</span>
+                            ${description ? `<span class="tx-description">${description}</span>` : ''}
+                            ${tagsHtml}
+                        </div>
                     </div>
-                </div>
-            </li>`;
+                    <div class="right-section">
+                        <div class="amount">
+                            ${t.type === 'expense' ? '-' : '+'}${VND_FORMATTER.format(Number(t.amount || 0))} ₫
+                        </div>
+                        <div class="actions">
+                            <button class="edit-btn"
+                                data-id="${t.id}"
+                                data-amount="${t.amount}"
+                                data-category="${safeCategory}"
+                                data-type="${t.type}"
+                                data-description="${description}"
+                                data-tags="${tagsAttr}"
+                                data-date="${t.date}">
+                                <i class="fas fa-edit"></i> Edit
+                            </button>
+                            <button class="delete-btn" data-id="${t.id}">
+                                <i class="fas fa-trash"></i> Delete
+                            </button>
+                        </div>
+                    </div>
+                </li>`;
+            }
         }
         EL.transactionList.innerHTML = htmlParts.join('');
     }
+
+    function applyDashboardData(data, effectiveMonth) {
+        if (!data) return;
+        const pending = window.mtOffline ? window.mtOffline.getQueue() : [];
+        const pendingDelta = pending.reduce((acc, item) => {
+            if (!item.date || item.date.startsWith(effectiveMonth)) {
+                return acc + (item.type === 'income' ? Number(item.amount || 0) : -Number(item.amount || 0));
+            }
+            return acc;
+        }, 0);
+
+        if (EL.balanceAmount) {
+            EL.balanceAmount.textContent = `${VND_FORMATTER.format((data.balance || 0) + pendingDelta)} ₫`;
+        }
+
+        if (data.all_time) {
+            if (EL.totalIncomeStat) EL.totalIncomeStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.income || 0))} ₫`;
+            if (EL.totalExpenseStat) EL.totalExpenseStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.expense || 0))} ₫`;
+        }
+
+        if (Array.isArray(data.transactions)) {
+            const merged = pending.length ? [...pending, ...data.transactions] : data.transactions;
+            updateSidebarStats(merged, effectiveMonth);
+
+            const chartData = {};
+            for (let i = 0; i < merged.length; i++) {
+                const t = merged[i];
+                const amount = Number(t.amount || 0);
+                if (chartData[t.category]) {
+                    chartData[t.category].amount += amount;
+                } else {
+                    chartData[t.category] = { amount: amount, type: t.type };
+                }
+            }
+            updateChart(chartData);
+
+            if (!filterState.active) {
+                renderTransactionList(data.transactions);
+            }
+        }
+
+        populateMonthOptions(data.available_months, EL.monthSelector ? EL.monthSelector.value : effectiveMonth);
+        if (EL.exportLink && !filterState.active) {
+            EL.exportLink.href = `/export?month=${effectiveMonth}`;
+        }
+    }
+
+    window.addEventListener('mt:offline-queue-changed', () => {
+        renderTransactionList(lastServerRows);
+        const cached = window.mtOffline ? window.mtOffline.getDashboardCache() : null;
+        if (cached && window.mtOffline?.isOffline()) {
+            const m = EL.monthSelector ? EL.monthSelector.value : new Date().toISOString().substring(0, 7);
+            applyDashboardData(cached, m);
+        }
+    });
 
     // ========== MAIN DATA FETCHING ==========
     let dataFetchController = null;
@@ -1058,55 +1243,27 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const url = `/api/data?month=${effectiveMonth}`;
             const response = await fetch(url, { signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
 
             if (!data) return;
-
-            // Update balance
-            if (EL.balanceAmount) {
-                EL.balanceAmount.textContent = `${VND_FORMATTER.format(data.balance || 0)} ₫`;
-            }
-
-            // Update All-Time Stats in Sidebar
-            if (data.all_time) {
-                if (EL.totalIncomeStat) EL.totalIncomeStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.income || 0))} ₫`;
-                if (EL.totalExpenseStat) EL.totalExpenseStat.textContent = `${VND_FORMATTER.format(Number(data.all_time.expense || 0))} ₫`;
-            }
-
-            // Update Stats in Sidebar (Selected Month)
-            if (Array.isArray(data.transactions)) {
-                updateSidebarStats(data.transactions, effectiveMonth);
-
-                // Process data for Chart
-                const chartData = {};
-                for (let i = 0; i < data.transactions.length; i++) {
-                    const t = data.transactions[i];
-                    const amount = Number(t.amount || 0);
-                    if (chartData[t.category]) {
-                        chartData[t.category].amount += amount;
-                    } else {
-                        chartData[t.category] = { amount: amount, type: t.type };
-                    }
-                }
-                updateChart(chartData);
-
-                // Only render directly when the smart filter module is inactive
-                if (!filterState.active) {
-                    renderTransactionList(data.transactions);
-                }
-            }
-
-            // The month list rides along with the payload, so booting needs no extra request
-            populateMonthOptions(data.available_months, EL.monthSelector ? EL.monthSelector.value : effectiveMonth);
-
-            // Keep the Excel export in sync with the visible month
-            if (EL.exportLink && !filterState.active) {
-                EL.exportLink.href = `/export?month=${effectiveMonth}`;
-            }
+            window.mtOffline?.setOfflineState(false);
+            window.mtOffline?.saveDashboardCache(data);
+            applyDashboardData(data, effectiveMonth);
             window.dispatchEvent(new CustomEvent('mt:data-refreshed', { detail: { month: effectiveMonth } }));
         } catch (error) {
             if (error.name === 'AbortError') return;
-            console.error('Error in fetchData:', error);
+            console.warn('PC offline — rendering cached dashboard:', error);
+            window.mtOffline?.setOfflineState(true);
+            const cached = window.mtOffline?.getDashboardCache();
+            if (cached) {
+                applyDashboardData(cached, effectiveMonth);
+                if (Array.isArray(cached.transactions)) {
+                    renderTransactionList(cached.transactions);
+                }
+            } else {
+                renderTransactionList([]);
+            }
         }
     }
     window.mtRefreshData = () => {
@@ -1281,8 +1438,10 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             if (error.name === 'AbortError') return;
-            console.error('Filter error:', error);
-            showToast('Lỗi lọc giao dịch: ' + error.message, 'error');
+            console.warn('Filter offline fallback:', error);
+            window.mtOffline?.setOfflineState(true);
+            const cached = window.mtOffline?.getDashboardCache();
+            renderTransactionList(cached && Array.isArray(cached.transactions) ? cached.transactions : []);
         }
     }
 
@@ -1540,7 +1699,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function updateChart(dataMap) {
         const ctxElement = document.getElementById('expenseChart');
-        if (!ctxElement) return;
+        if (!ctxElement || typeof Chart === 'undefined') return;
 
         const ctx = ctxElement.getContext('2d');
         const labels = Object.keys(dataMap);
@@ -1689,39 +1848,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Removing redundant global call
 
 
-    // Load saved background
-    const savedBg = localStorage.getItem('custom_bg');
-    if (savedBg) {
-        document.body.style.backgroundImage = `url(${savedBg})`;
-    }
-
-    EL.bgBtn?.addEventListener('click', () => {
-        EL.bgInput.click();
-    });
-
-    EL.resetBgBtn?.addEventListener('click', () => {
-        if (confirm('Remove custom background?')) {
-            localStorage.removeItem('custom_bg');
-            document.body.style.backgroundImage = '';
-        }
-    });
-
-    EL.bgInput?.addEventListener('change', (e) => {
-        const file = e.target.files[0];
-        if (file) {
-            const reader = new FileReader();
-            reader.onload = function (event) {
-                const bgUrl = event.target.result;
-                document.body.style.backgroundImage = `url(${bgUrl})`;
-                try {
-                    localStorage.setItem('custom_bg', bgUrl);
-                } catch (err) {
-                    alert('Image too large to save! Try a smaller image.');
-                }
-            };
-            reader.readAsDataURL(file);
-        }
-    });
+    // Clean up any legacy saved base64 custom background from localStorage
+    localStorage.removeItem('custom_bg');
 
 
 
@@ -1938,7 +2066,9 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const url = month ? `/api/assets?month=${month}` : '/api/assets';
             const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const assets = await response.json();
+            window.mtOffline?.saveAssetsCache(assets);
 
             EL.assetsLoading.style.display = 'none';
             EL.assetsContent.style.display = 'block';
@@ -2103,8 +2233,18 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
         } catch (e) {
-            console.error('Error fetching assets:', e);
-            if (EL.assetsLoading) EL.assetsLoading.textContent = 'Failed to load assets.';
+            console.warn('Assets offline fallback:', e);
+            const cachedAssets = window.mtOffline ? window.mtOffline.getAssetsCache() : [];
+            if (EL.assetSelect && Array.isArray(cachedAssets) && cachedAssets.length) {
+                while (EL.assetSelect.options.length > 1) EL.assetSelect.remove(1);
+                cachedAssets.filter(a => ['Cash', 'Bank', 'Other'].includes(a.type)).forEach(a => {
+                    const opt = document.createElement('option');
+                    opt.value = a.id;
+                    opt.textContent = `${a.name} (${formatVND(a.amount)})`;
+                    EL.assetSelect.appendChild(opt);
+                });
+            }
+            if (EL.assetsLoading) EL.assetsLoading.textContent = 'Đang offline (hiển thị khi bật PC).';
         }
     }
 
