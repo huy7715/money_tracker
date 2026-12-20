@@ -15,9 +15,10 @@ sys.path.insert(0, BASE)
 
 from money_tracker.backend.manager import FinanceManager
 
-tmp_db = os.path.join(tempfile.gettempdir(), 'mt_filter_test.db')
-if os.path.exists(tmp_db):
-    os.remove(tmp_db)
+test_dir = tempfile.TemporaryDirectory()
+tmp_db = os.path.join(test_dir.name, 'test.db')
+os.environ['MONEY_TRACKER_DB_PATH'] = tmp_db
+os.environ['APP_PASSWORD'] = ''
 
 manager = FinanceManager(db_path=tmp_db)
 
@@ -194,5 +195,5 @@ if failures:
     print('FAILED:', failures)
     sys.exit(1)
 
-os.remove(tmp_db)
+test_dir.cleanup()
 print('ALL TESTS PASSED')

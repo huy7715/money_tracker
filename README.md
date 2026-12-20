@@ -48,9 +48,31 @@ Transfers between the user's own assets (category `Transfer`) are excluded from 
 
 ## Tests
 ```bash
+py tests/test_deployment.py
+py tests/test_pro_features.py
 py tests/test_smart_filters.py
 py tests/test_smart_features.py
 node tests/test_amount_expression.js
+node tests/test_offline.js
 ```
-The Python checks run against a throw-away SQLite database, so `money_tracker.db` is never modified. The Node check exercises the real amount-expression helpers extracted from `web/static/js/script.js`.
+The Python checks run against a throw-away SQLite database, so `money_tracker.db` is never modified. The Node checks verify offline retries and exercise the real amount-expression helpers extracted from `web/static/js/script.js`.
 
+
+## Cập nhật PythonAnywhere
+
+1. Trong ứng dụng đang chạy, bấm **Sao Lưu** và lưu file trên máy cá nhân. Đồng bộ hết giao dịch đang chờ.
+2. Trên PythonAnywhere, mở **Consoles → Bash**. Nếu Web có cấu hình virtualenv, kích hoạt đúng môi trường đó trước khi chạy lệnh.
+
+```bash
+cd ~/money_tracker
+git pull --ff-only origin main
+python3 deploy/prepare.py
+```
+
+3. Chỉ bấm **Web → Reload** khi có dòng `OK - Web > Reload`. Nếu Git báo lỗi, dừng lại và kiểm tra `git status`. Không ghi đè dữ liệu trên máy chủ.
+4. Đăng nhập lại qua HTTPS. Kiểm tra số dư với sao kê, nhất là các tài sản mà lệnh trên liệt kê. Danh sách chỉ gợi ý đối chiếu, không kết luận số dư sai.
+5. Mở **Tài sản → bút sửa** trên quỹ, chọn nguồn góp tiền và số tiền hàng tháng. Để nguồn trống sẽ tạm dừng. Mỗi tháng bắt đầu từ tháng tiếp theo, lần mở tổng quan đầu ngày theo giờ Việt Nam sẽ kiểm tra tiền nguồn và hạn quỹ. Nếu thiếu số dư, ứng dụng thử lại vào ngày tiếp theo khi bạn mở app. Không truy thu các tháng đã bỏ qua. Đây là ghi sổ nội bộ.
+
+Lệnh chuẩn bị đọc database ở chế độ chỉ đọc. Nó cập nhật `~/.env`, giữ mật khẩu đang dùng hoặc yêu cầu đặt nếu thiếu, tạo khóa phiên khi thiếu, ngắn hoặc trùng mật khẩu, bật chế độ cloud và tắt realtime. Giữ riêng khóa kho mật khẩu cũ. Không commit file .env. File WSGI mẫu cho lần cài mới nằm ở `deploy/pythonanywhere_wsgi.py`.
+
+**Sao lưu** tải một bản SQLite mới. Khi mở tổng quan lần đầu mỗi ngày, app giữ tối đa hai bản nén cạnh database, mặc định trong `~/money_tracker.db.backups/`. Bản nén không được mã hóa. Giữ thêm bản tải về ở nơi riêng tư ngoài máy chủ. Để kiểm tra bản nén, giải nén .gz thành file .db mới và mở bản sao bằng SQLite. Không chép đè database khi app đang chạy.

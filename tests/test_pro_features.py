@@ -5,14 +5,15 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from money_tracker.backend.manager import FinanceManager
-from money_tracker.web import app as web_app
 
 
 def main():
-    fd, db = tempfile.mkstemp(suffix=".db")
-    os.close(fd)
-    try:
-        m = FinanceManager(db_path=db)
+    with tempfile.TemporaryDirectory() as folder:
+        db = os.path.join(folder, "test.db")
+        os.environ['MONEY_TRACKER_DB_PATH'] = db
+        os.environ['APP_PASSWORD'] = ''
+        from money_tracker.web import app as web_app
+        m = web_app.manager
 
         # 1. Liabilities + Net Worth History
         cc_id = m.storage.add_asset("Visa Card", "Credit Card", 5_000_000)
@@ -88,18 +89,51 @@ def main():
         print("PASS  Enhanced Monthly Report (Savings Rate, MoM, Cash Flow)")
 
         # 8. Flask endpoints smoke check
-        web_app.manager = m
         c = web_app.app.test_client()
         for ep in ("/", "/reports", "/api/net-worth-history", "/api/categories", "/api/rules", "/api/tags"):
             r = c.get(ep)
             assert r.status_code == 200, (ep, r.status_code)
         print("PASS  All Flask endpoints return 200")
+        source = m.storage.add_asset("Test source", "Bank", 500_000)
+        funding = dict(name="Test savings", type="Bank", amount=120_000, source_asset_id=str(source))
+        result = c.post("/api/assets", json=funding)
+        assert result.status_code == 200
+        target = result.get_json()["id"]
+        assert m.storage.get_asset_by_id(target)["amount"] == 120_000
+        assert m.storage.get_asset_by_id(source)["amount"] == 380_000
+        count = len(m.storage.get_transactions())
+        assert c.post("/api/assets", json=dict(funding, name="Invalid", source_asset_id=-1)).status_code == 400
+        assert not any(a["name"] == "Invalid" for a in m.get_assets())
+        try:
+            m.transfer(100, source, -1, "Missing target")
+            raise AssertionError("Missing target accepted")
+        except ValueError:
+            pass
+        assert m.storage.get_asset_by_id(source)["amount"] == 380_000
+        assert len(m.storage.get_transactions()) == count
+        print("PASS  Initial funding and failed transfer rollback")
+
+        payload = dict(client_id="retry", amount=50_000, type="expense", category="Food",
+                       description="Lunch", asset_id=source, tags="test")
+        assert c.post("/add", json=dict(payload, amount="Infinity")).status_code == 400
+        assert c.post("/add", json=dict(payload, asset_id=-1)).status_code == 400
+        assert c.post("/add", json=payload).status_code == 201
+        web_app.manager = FinanceManager(db_path=db)
+        assert c.post("/add", json=payload).get_json()["deduplicated"]
+        assert c.post("/add", json=dict(payload, client_id="second")).status_code == 201
+        assert len(m.storage.get_transactions()) == count + 2
+        assert m.storage.get_asset_by_id(source)["amount"] == 280_000
+        print("PASS  Retried and distinct offline submissions")
+
+        os.environ["APP_PASSWORD"] = "Thử nghiệm"
+        assert c.get("/api/data").status_code == 401
+        assert c.post("/login", data={"password": "sai mật khẩu"}).status_code == 401
+        assert c.post("/login", data={"password": os.environ["APP_PASSWORD"]}).status_code == 302
+        assert c.get("/").status_code == 200
+        c.get("/logout")
+        assert c.get("/api/data").status_code == 401
+        print("PASS  Unicode password and logout")
         print("\nALL PRO FEATURE TESTS PASSED")
-    finally:
-        for suffix in ("", "-wal", "-shm"):
-            p = db + suffix
-            if os.path.exists(p):
-                os.unlink(p)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,19 @@
 from flask import Flask, render_template, request, jsonify, Response, send_file, session, redirect, url_for
 from flask_socketio import SocketIO
-from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.middleware.proxy_fix import ProxyFix
 import csv
 import gzip
 import hashlib
 import hmac
+import math
 import io
 import os
 import secrets
 import socket
+import sqlite3
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sys
 import threading
 
@@ -24,13 +25,13 @@ for _p in (_PARENT_ROOT, _PKG_ROOT):
         sys.path.insert(0, _p)
 
 try:
+    from money_tracker.backend.backup import daily_backup, snapshot
     from money_tracker.backend.manager import FinanceManager
     from money_tracker.backend.security import VaultSecurityError
-    from money_tracker.backend import food_places
 except ImportError:
+    from backend.backup import daily_backup, snapshot
     from backend.manager import FinanceManager
     from backend.security import VaultSecurityError
-    from backend import food_places
 
 try:
     from dotenv import load_dotenv
@@ -39,7 +40,7 @@ except ImportError:  # optional: real environment variables still work without i
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-socketio = SocketIO(app, cors_allowed_origins="*")
+socketio = SocketIO(app)
 
 # Pick up template edits without a restart (keeps HTML/JS in sync while developing)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
@@ -79,6 +80,8 @@ _COMPRESSIBLE_MIMETYPES = (
 @app.after_request
 def optimize_response(response):
     """Add static cache headers and gzip-compress compressible responses."""
+    if request.path.startswith('/api/') or request.path in ('/', '/login', '/reports', '/export'):
+        response.headers['Cache-Control'] = 'private, no-store'
     if not app.debug and request.path.startswith('/static/'):
         response.headers['Cache-Control'] = 'public, max-age=86400'
 
@@ -114,6 +117,13 @@ if load_dotenv is not None:
 
 # Session & Cloud Auth Configuration (active automatically whenever APP_PASSWORD is set)
 _env_secret = (os.getenv('APP_SECRET_KEY') or '').strip()
+_cloud = os.getenv('MT_CLOUD') == '1' or bool(os.getenv('PYTHONANYWHERE_DOMAIN'))
+if _cloud:
+    password = (os.getenv('APP_PASSWORD') or '').strip()
+    if not password or len(_env_secret) < 32 or _env_secret == password:
+        raise RuntimeError('Set APP_PASSWORD and a separate APP_SECRET_KEY (32+ characters) in ~/.env')
+    app.config['SESSION_COOKIE_SECURE'] = True
+
 if _env_secret:
     app.secret_key = _env_secret
 elif (os.getenv('APP_PASSWORD') or '').strip():
@@ -196,7 +206,7 @@ def login_page():
 
     submitted = (request.form.get('password') or '').strip()
     expected = _get_app_password()
-    if hmac.compare_digest(submitted, expected):
+    if hmac.compare_digest(submitted.encode(), expected.encode()):
         with _LOGIN_LOCK:
             _LOGIN_FAILURES.pop(client_ip, None)
         session['mt_authenticated'] = True
@@ -229,103 +239,46 @@ else:
 
 manager = FinanceManager(db_path=_db_path)
 
-# Cache for recurring contribution check with thread-safety
-_last_contribution_check = None
-_contribution_lock = threading.Lock()
+_maintenance_day = None
+_maintenance_lock = threading.Lock()
+_backup_failed = False
 
-def check_and_process_contributions():
-    """Check and process recurring contributions only once per day (thread-safe)"""
-    global _last_contribution_check
-    current_date = datetime.now().strftime("%Y-%m-%d")
-    
-    if _last_contribution_check != current_date:
-        with _contribution_lock:
-            # Double-check after acquiring lock
-            if _last_contribution_check != current_date:
-                current_month = datetime.now().strftime("%Y-%m")
-                manager.check_recurring_contributions(current_month)
-                _last_contribution_check = current_date
+
+def local_day():
+    return datetime.now(timezone(timedelta(hours=7))).date().isoformat()
+
+
+def run_daily_maintenance():
+    global _maintenance_day, _backup_failed
+    day = local_day()
+    if _maintenance_day == day:
+        return
+    with _maintenance_lock:
+        if _maintenance_day == day:
+            return
+        try:
+            daily_backup(manager.storage.db_path, day)
+            _backup_failed = False
+        except (OSError, sqlite3.Error):
+            app.logger.exception('Automatic backup failed')
+            _backup_failed = True
+        manager.storage.process_contributions(day)
+        _maintenance_day = day
+
 
 @app.route('/')
 def index():
     # User request: "Total Balance" should show only specific month usage (Net Income)
-    current_month = datetime.now().strftime("%Y-%m")
+    current_month = local_day()[:7]
     
     # Auto-process recurring savings (cached to run only once per day)
-    check_and_process_contributions()
+    run_daily_maintenance()
 
     # Fetch transactions once and derive monthly net balance in memory
     transactions = manager.get_recent_transactions(current_month)
     balance = sum(t.amount if t.type == 'income' else -t.amount for t in transactions)
     
-    food_default = (os.getenv('FOOD_SEARCH_DEFAULT_ADDRESS') or '').strip()
-    return render_template('index.html', balance=balance, transactions=transactions,
-                           food_default_area=food_default.partition(',')[2].strip())
-
-
-@app.post('/api/nearby-food')
-def nearby_food():
-    api_key = (os.getenv('GOOGLE_PLACES_API_KEY') or '').strip()
-    if not api_key:
-        return jsonify(error='Chưa cấu hình Google Places API key. Bạn vẫn có thể mở Google Maps.'), 503
-
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify(error='Dữ liệu tìm kiếm không hợp lệ.'), 400
-
-    dish = data.get('dish', 'Quán ăn')
-    address = data.get('address', '')
-    radius = data.get('radius_km', 4)
-    max_price = data.get('max_price')
-    coordinates = data.get('coordinates')
-    if (not isinstance(dish, str) or not 1 <= len(dish.strip()) <= 80
-            or not isinstance(address, str) or len(address) > 160
-            or type(radius) not in (int, float) or not 1 <= radius <= 10
-            or (max_price is not None and (type(max_price) is not int or not 1 <= max_price <= 10000000))):
-        return jsonify(error='Kiểm tra lại món ăn, bán kính hoặc giá tối đa.'), 400
-    if coordinates is not None:
-        if not isinstance(coordinates, dict):
-            return jsonify(error='Tọa độ không hợp lệ.'), 400
-        lat, lon = coordinates.get('latitude'), coordinates.get('longitude')
-        if (type(lat) not in (int, float) or not -90 <= lat <= 90
-                or type(lon) not in (int, float) or not -180 <= lon <= 180):
-            return jsonify(error='Tọa độ không hợp lệ.'), 400
-        coordinates = {'latitude': lat, 'longitude': lon}
-
-    address = address.strip() or (os.getenv('FOOD_SEARCH_DEFAULT_ADDRESS') or '').strip()
-    if not address and coordinates is None:
-        return jsonify(error='Hãy nhập địa chỉ hoặc dùng vị trí hiện tại.'), 400
-    try:
-        matched_address, places = food_places.search(api_key, dish.strip(), address, coordinates, radius, max_price)
-    except food_places.PlacesError as error:
-        return jsonify(error=str(error)), 502
-
-    signer = URLSafeTimedSerializer(app.secret_key, salt='nearby-food-photo')
-    for place in places:
-        photo = place.pop('photo')
-        if photo:
-            place['photo_url'] = url_for('nearby_food_photo', token=signer.dumps(photo['name']))
-            place['photo_authors'] = photo.get('authorAttributions', [])
-    response = jsonify(places=places, matched_address=matched_address)
-    response.headers['Cache-Control'] = 'no-store'
-    return response
-
-
-@app.get('/api/nearby-food/photo/<token>')
-def nearby_food_photo(token):
-    api_key = (os.getenv('GOOGLE_PLACES_API_KEY') or '').strip()
-    if not api_key:
-        return '', 404
-    signer = URLSafeTimedSerializer(app.secret_key, salt='nearby-food-photo')
-    try:
-        name = signer.loads(token, max_age=900)
-        photo_url = food_places.photo_url(api_key, name)
-    except (BadData, food_places.PlacesError):
-        return '', 404
-    response = redirect(photo_url)
-    response.headers['Cache-Control'] = 'no-store'
-    response.headers['Referrer-Policy'] = 'no-referrer'
-    return response
+    return render_template('index.html', balance=balance, transactions=transactions, backup_failed=_backup_failed)
 
 @app.route('/manifest.json')
 def pwa_manifest():
@@ -402,33 +355,6 @@ def reports():
     return render_template('reports.html')
 
 
-_RECENT_ADD_LOCK = threading.Lock()
-_RECENT_ADD_CACHE = {}  # key -> timestamp
-
-
-def _is_duplicate_add_submission(client_id, sig, window_seconds=2.5):
-    """Prevent accidental double/spam taps on mobile from inserting duplicate rows."""
-    now = time.time()
-    with _RECENT_ADD_LOCK:
-        # Prune stale entries
-        stale = [k for k, ts in _RECENT_ADD_CACHE.items() if now - ts > 60.0]
-        for k in stale:
-            _RECENT_ADD_CACHE.pop(k, None)
-
-        if client_id:
-            cid_key = ('cid', str(client_id))
-            if cid_key in _RECENT_ADD_CACHE:
-                return True
-            _RECENT_ADD_CACHE[cid_key] = now
-
-        sig_key = ('sig', sig)
-        prev_ts = _RECENT_ADD_CACHE.get(sig_key)
-        if prev_ts is not None and (now - prev_ts) <= window_seconds:
-            return True
-        _RECENT_ADD_CACHE[sig_key] = now
-        return False
-
-
 @app.route('/add', methods=['POST'])
 def add_transaction():
     data = request.json
@@ -436,12 +362,15 @@ def add_transaction():
     # Input validation
     try:
         # Validate required fields
-        if not data.get('amount') or not data.get('category') or not data.get('type'):
+        if not isinstance(data, dict) or not data.get('amount') or not data.get('category') or not data.get('type'):
             return jsonify({'success': False, 'error': 'Thiếu thông tin bắt buộc'}), 400
         
         # Validate amount
-        amount = float(data['amount'])
-        if amount <= 0:
+        try:
+            amount = float(data['amount'])
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({'success': False, 'error': 'Số tiền không hợp lệ'}), 400
+        if not math.isfinite(amount) or amount <= 0:
             return jsonify({'success': False, 'error': 'Số tiền phải lớn hơn 0'}), 400
         
         # Validate type
@@ -467,9 +396,9 @@ def add_transaction():
 
         description = data.get('description', '')
         date_val = data.get('date')
-        dedup_sig = (round(amount, 2), category, tx_type, str(description).strip().lower(), str(date_val or ''), asset_id)
-        if _is_duplicate_add_submission(data.get('client_id'), dedup_sig):
-            return jsonify({'success': True, 'deduplicated': True}), 200
+        client_id = data.get('client_id')
+        if client_id is not None and (not isinstance(client_id, str) or not 1 <= len(client_id) <= 128):
+            return jsonify({'success': False, 'error': 'Mã giao dịch không hợp lệ'}), 400
 
         raw_tags = data.get('tags')
         if isinstance(raw_tags, str):
@@ -479,15 +408,18 @@ def add_transaction():
         else:
             tags = None
         
-        manager.add_transaction(
+        saved = manager.add_transaction(
             amount=amount,
             category=category,
             type=tx_type,
             description=description,
             date=date_val,
             asset_id=asset_id,
-            tags=tags
+            tags=tags,
+            client_id=client_id
         )
+        if saved is None:
+            return jsonify({'success': True, 'deduplicated': True}), 200
         # Reinforce category learning whenever the user saves a note with a category
         if description and str(description).strip() and category != 'Transfer':
             try:
@@ -524,12 +456,12 @@ def update_transaction(transaction_id):
     # Input validation
     try:
         # Validate required fields
-        if not data.get('amount') or not data.get('category') or not data.get('type') or not data.get('date'):
+        if not isinstance(data, dict) or not data.get('amount') or not data.get('category') or not data.get('type') or not data.get('date'):
             return jsonify({'success': False, 'error': 'Thiếu thông tin bắt buộc'}), 400
         
         # Validate amount
         amount = float(data['amount'])
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             return jsonify({'success': False, 'error': 'Số tiền phải lớn hơn 0'}), 400
         
         # Validate type
@@ -588,11 +520,11 @@ def update_transaction(transaction_id):
 def get_data():
     # Use standard month if not provided
     month = request.args.get('month') # Format: YYYY-MM
-    current_month = datetime.now().strftime("%Y-%m")
+    current_month = local_day()[:7]
     effective_month = month if month else current_month
     
     # Auto-process recurring savings (cached to run only once per day)
-    check_and_process_contributions()
+    run_daily_maintenance()
     
     # Fetch month transactions once and compute balance in memory (avoids extra DB query)
     transactions = manager.get_recent_transactions(effective_month)
@@ -998,33 +930,23 @@ def handle_assets():
             start_date=data.get('start_date'),
             end_date=data.get('end_date'),
             auto_contribution=data.get('auto_contribution', 0),
-            last_updated_month=data.get('last_updated_month'),
+            last_updated_month=local_day()[:7],
+            contribution_source_id=data.get('contribution_source_id'),
             units=data.get('units', 0),
             purchase_price=data.get('purchase_price', 0),
             current_nav=data.get('current_nav', 0),
+            source_asset_id=data.get('source_asset_id'),
             classification=data.get('classification')
         )
         
         if not new_id:
             return jsonify({'success': False, 'error': 'Tên tài sản đã tồn tại'}), 400
 
-        # 2. Deduct from source asset if provided
-        source_id = data.get('source_asset_id')
-        if source_id and data.get('amount'):
-            try:
-                manager.transfer(
-                    amount=float(data['amount']),
-                    from_asset_id=source_id,
-                    to_asset_id=new_id,
-                    description=f"Initial funding for {data['name']}",
-                    date=data.get('start_date') or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                )
-            except Exception as e:
-                print(f"Warning: Failed to process initial funding transaction: {e}")
-        
         socketio.emit('data_updated', {'type': 'asset', 'action': 'add'})
         return jsonify({'success': True, 'id': new_id})
         
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'Số tiền hoặc tài sản nguồn không hợp lệ'}), 400
     except Exception as e:
         print(f"Error creating asset: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -1074,7 +996,8 @@ def handle_asset_item(asset_id):
             start_date=data.get('start_date'),
             end_date=data.get('end_date'),
             auto_contribution=data.get('auto_contribution', 0),
-            last_updated_month=data.get('last_updated_month'),
+            last_updated_month=local_day()[:7],
+            contribution_source_id=data.get('contribution_source_id'),
             units=data.get('units', 0),
             purchase_price=data.get('purchase_price', 0),
             current_nav=data.get('current_nav', 0),
@@ -1085,22 +1008,21 @@ def handle_asset_item(asset_id):
             return jsonify({'success': True})
         else:
             return jsonify({'success': False, 'error': 'Cập nhật thất bại'}), 400
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'Số tiền hoặc nguồn đóng góp không hợp lệ'}), 400
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
         
 @app.route('/api/backup')
 def backup_database():
-    try:
-        manager.storage.checkpoint_wal()
-        db_path = manager.storage.db_path
-        return send_file(
-            db_path,
-            mimetype="application/x-sqlite3",
-            as_attachment=True,
-            download_name="money_tracker_backup.db"
-        )
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    def stream():
+        with snapshot(manager.storage.db_path) as path, path.open('rb') as backup:
+            yield from iter(lambda: backup.read(65536), b'')
+
+    return Response(stream(), mimetype='application/x-sqlite3', headers={
+        'Content-Disposition': f'attachment; filename="money_tracker_{local_day()}.db"'
+    })
+
 
 @app.route('/api/goals', methods=['GET'])
 def get_goals():

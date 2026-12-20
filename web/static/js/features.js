@@ -7,221 +7,6 @@
  * 5. CSV / Bank Statement Importer
  */
 document.addEventListener('DOMContentLoaded', () => {
-    const dialog = document.getElementById('nearby-food-dialog');
-    if (!dialog) return;
-
-    const choice = document.getElementById('nearby-food-choice');
-    const area = document.getElementById('nearby-food-area');
-    const locate = document.getElementById('nearby-food-locate');
-    const status = document.getElementById('nearby-food-status');
-    const maps = document.getElementById('nearby-food-maps');
-    const form = document.getElementById('nearby-food-form');
-    const radius = document.getElementById('nearby-food-radius');
-    const price = document.getElementById('nearby-food-price');
-    const searchButton = document.getElementById('nearby-food-search');
-    const results = document.getElementById('nearby-food-results');
-    const list = document.getElementById('nearby-food-list');
-    const defaultStatus = status.textContent.trim();
-    const formatPrice = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' });
-    const formatDistance = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 1 });
-    const priceLabels = {
-        PRICE_LEVEL_FREE: 'Miễn phí',
-        PRICE_LEVEL_INEXPENSIVE: 'Bình dân',
-        PRICE_LEVEL_MODERATE: 'Tầm trung',
-        PRICE_LEVEL_EXPENSIVE: 'Cao',
-        PRICE_LEVEL_VERY_EXPENSIVE: 'Rất cao',
-    };
-    let coordinates = null;
-    let locationRequest = 0;
-    let searchRequest = null;
-
-    function updateMapsLink() {
-        const searchArea = area.value.trim() || (coordinates ? '' : dialog.dataset.defaultArea);
-        const url = new URL('https://www.google.com/maps/search/');
-        url.searchParams.set('api', '1');
-        url.searchParams.set('query', searchArea ? `${choice.value} ${searchArea}` : choice.value);
-        maps.href = url.href;
-    }
-
-    function clearResults() {
-        searchRequest?.abort();
-        searchRequest = null;
-        searchButton.disabled = false;
-        results.hidden = true;
-        list.replaceChildren();
-    }
-
-    function addAttribution(parent, label, uri) {
-        const link = document.createElement('a');
-        if (typeof uri === 'string' && uri.startsWith('https://')) {
-            link.href = uri;
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            link.textContent = label;
-            parent.append(link);
-        } else {
-            parent.append(label);
-        }
-    }
-
-    function createPlaceCard(place) {
-        const card = document.createElement('li');
-        const title = document.createElement('a');
-        const placeUrl = new URL('https://www.google.com/maps/search/');
-        placeUrl.searchParams.set('api', '1');
-        placeUrl.searchParams.set('query', [place.name, place.address].filter(Boolean).join(', '));
-        placeUrl.searchParams.set('query_place_id', place.id);
-        title.href = placeUrl.href;
-        title.target = '_blank';
-        title.rel = 'noopener noreferrer';
-        title.textContent = place.name;
-        const heading = document.createElement('h3');
-        heading.append(title);
-        card.append(heading);
-
-        const address = document.createElement('p');
-        address.textContent = place.address;
-        const details = document.createElement('p');
-        const min = place.start_price != null ? formatPrice.format(place.start_price) : null;
-        const max = place.end_price != null ? formatPrice.format(place.end_price) : null;
-        const cost = max ? (min ? `${min} – ${max}` : `Dưới ${max}`)
-            : (min ? `Từ ${min}` : priceLabels[place.price_level] || 'Chưa có giá');
-        details.textContent = `${formatDistance.format(place.distance_km)} km · ${cost}`;
-        card.append(address, details);
-
-        if (place.photo_url) {
-            const figure = document.createElement('figure');
-            const photo = document.createElement('img');
-            photo.alt = `Ảnh của ${place.name}`;
-            photo.loading = 'lazy';
-            photo.referrerPolicy = 'no-referrer';
-            photo.addEventListener('error', () => figure.remove(), { once: true });
-            photo.src = place.photo_url;
-            figure.append(photo);
-            if (place.photo_authors?.length) {
-                const credit = document.createElement('figcaption');
-                credit.append('Ảnh: ');
-                place.photo_authors.forEach((author, index) => {
-                    if (index) credit.append(' · ');
-                    addAttribution(credit, author.displayName || 'Tác giả', author.uri);
-                });
-                figure.append(credit);
-            }
-            card.prepend(figure);
-        }
-        for (const provider of place.attributions || []) {
-            const credit = document.createElement('small');
-            addAttribution(credit, provider.provider, provider.providerUri);
-            card.append(credit);
-        }
-        return card;
-    }
-
-    form.addEventListener('submit', async event => {
-        event.preventDefault();
-        clearResults();
-        const controller = new AbortController();
-        searchRequest = controller;
-        searchButton.disabled = true;
-        status.textContent = 'Đang tìm quán…';
-        try {
-            const response = await fetch('/api/nearby-food', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    dish: choice.value,
-                    address: area.value.trim(),
-                    coordinates,
-                    radius_km: radius.valueAsNumber,
-                    max_price: price.value === '' ? null : price.valueAsNumber,
-                }),
-                signal: controller.signal,
-            });
-            const data = await response.json();
-            if (controller.signal.aborted) return;
-            if (!response.ok) {
-                status.textContent = data.error || 'Không tải được danh sách quán.';
-                return;
-            }
-            if (!data.places.length) {
-                status.textContent = 'Không thấy quán phù hợp. Thử tăng bán kính, bỏ giới hạn giá hoặc chọn món khác.';
-                return;
-            }
-            list.replaceChildren(...data.places.map(createPlaceCard));
-            results.hidden = false;
-            const originText = data.matched_address ? ` quanh ${data.matched_address}` : '';
-            status.textContent = `Tìm thấy ${data.places.length} quán${originText}.`;
-        } catch {
-            if (!controller.signal.aborted) status.textContent = 'Không tải được danh sách quán. Hãy thử lại.';
-        } finally {
-            if (searchRequest === controller) {
-                searchRequest = null;
-                searchButton.disabled = false;
-            }
-        }
-    });
-
-    document.getElementById('open-nearby-food').addEventListener('click', () => dialog.showModal());
-    choice.addEventListener('change', updateMapsLink);
-    form.addEventListener('input', () => {
-        clearResults();
-        if (coordinates) status.textContent = 'Đang dùng vị trí hiện tại.';
-        else if (!area.value.trim()) status.textContent = defaultStatus;
-    });
-    document.getElementById('nearby-food-suggest').addEventListener('click', () => {
-        const dishes = Array.from(choice.options).slice(1).filter(option => option.value !== choice.value);
-        choice.value = dishes[Math.floor(Math.random() * dishes.length)].value;
-        choice.dispatchEvent(new Event('input', { bubbles: true }));
-        updateMapsLink();
-    });
-
-    function clearDeviceLocation() {
-        locationRequest += 1;
-        coordinates = null;
-        locate.disabled = false;
-        status.textContent = area.value.trim() ? 'Đang dùng khu vực bạn nhập.' : defaultStatus;
-        updateMapsLink();
-    }
-
-    area.addEventListener('input', clearDeviceLocation);
-    dialog.addEventListener('close', () => {
-        clearDeviceLocation();
-        clearResults();
-    });
-
-    locate.addEventListener('click', () => {
-        if (!window.isSecureContext || !navigator.geolocation) {
-            status.textContent = 'Không thể lấy vị trí tại đây. Hãy nhập khu vực hoặc dùng vị trí trong Google Maps.';
-            return;
-        }
-
-        const request = ++locationRequest;
-        coordinates = null;
-        clearResults();
-        updateMapsLink();
-        locate.disabled = true;
-        status.textContent = 'Đang lấy vị trí…';
-        navigator.geolocation.getCurrentPosition(({ coords }) => {
-            if (request !== locationRequest || !dialog.open) return;
-            area.value = '';
-            coordinates = { latitude: Number(coords.latitude.toFixed(5)), longitude: Number(coords.longitude.toFixed(5)) };
-            clearResults();
-            updateMapsLink();
-            status.textContent = 'Đang dùng vị trí hiện tại.';
-            locate.disabled = false;
-        }, error => {
-            if (request !== locationRequest || !dialog.open) return;
-            status.textContent = error.code === 1
-                ? 'Chưa được cấp quyền vị trí. Hãy nhập khu vực hoặc dùng vị trí trong Google Maps.'
-                : 'Không lấy được vị trí. Hãy thử lại hoặc nhập khu vực.';
-            locate.disabled = false;
-        }, { timeout: 8000, maximumAge: 60000 });
-    });
-
-    updateMapsLink();
-});
-
-document.addEventListener('DOMContentLoaded', () => {
     const fmt = new Intl.NumberFormat('vi-VN');
     const formatVND = (v) => fmt.format(Math.round(Number(v || 0)));
     const toast = (msg, type = 'success') => {
@@ -841,8 +626,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const tsBox = document.getElementById('mobile-tailscale-box');
         const tsUrl = document.getElementById('mobile-tailscale-url');
         try {
-            const res = await fetch('/api/network-info');
-            const info = await res.json();
+            const info = location.protocol === 'https:' ? {} : await (await fetch('/api/network-info')).json();
             const targetUrl = info.lan_url || window.location.origin;
             if (urlInput) urlInput.value = targetUrl;
             if (qrImg && targetUrl) {
@@ -907,8 +691,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const writeJsonLS = (key, value) => {
         try {
             localStorage.setItem(key, JSON.stringify(value));
+            return true;
         } catch (err) {
             console.warn('localStorage write skipped:', err);
+            return false;
         }
     };
 
@@ -932,7 +718,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 banner.style.display = 'flex';
                 banner.classList.add('is-offline');
                 banner.classList.remove('has-pending');
-                statusEl.textContent = `Chưa bật Offline trên Chrome ĐT: mở chrome://flags/#unsafely-treat-insecure-origin-as-secure, nhập ${location.origin} → Enabled → Relaunch`;
+                statusEl.textContent = `Mở Money Tracker qua HTTPS để dùng chế độ ngoại tuyến.`;
                 if (btn) btn.style.display = 'none';
                 return;
             }
@@ -947,11 +733,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (isPcOffline) {
             statusEl.textContent = queue.length > 0
-                ? `Chế độ Offline (PC đang tắt) · Có ${queue.length} giao dịch lưu tạm chờ đồng bộ`
-                : 'Chế độ Offline (PC đang tắt) · Bạn vẫn có thể thêm giao dịch lưu tạm trên máy này';
+                ? `Mất kết nối · Có ${queue.length} giao dịch lưu tạm chờ đồng bộ`
+                : 'Mất kết nối · Bạn vẫn có thể thêm giao dịch lưu tạm trên máy này';
             if (btn) btn.textContent = isSyncingQueue ? 'Đang thử...' : 'Thử kết nối & Đồng bộ';
         } else {
-            statusEl.textContent = `Đã kết nối PC · Có ${queue.length} giao dịch lưu tạm sẵn sàng đồng bộ`;
+            statusEl.textContent = `Đã kết nối · Có ${queue.length} giao dịch lưu tạm sẵn sàng đồng bộ`;
             if (btn) btn.textContent = isSyncingQueue ? 'Đang đồng bộ...' : `Đồng bộ ngay (${queue.length})`;
         }
     }
@@ -964,7 +750,7 @@ document.addEventListener('DOMContentLoaded', () => {
         enqueue(txData) {
             const queue = this.getQueue();
             const item = {
-                client_id: 'off_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                client_id: txData.client_id || 'off_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                 amount: Number(txData.amount || 0),
                 category: txData.category || 'Other',
                 type: txData.type || 'expense',
@@ -975,16 +761,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 _offline: true
             };
             queue.unshift(item);
-            writeJsonLS(OFFLINE_QUEUE_KEY, queue);
+            if (!writeJsonLS(OFFLINE_QUEUE_KEY, queue)) return null;
             updateOfflineBanner();
             window.dispatchEvent(new CustomEvent('mt:offline-queue-changed'));
             return item;
         },
         removeQueued(clientId) {
             const queue = this.getQueue().filter(item => item.client_id !== clientId);
-            writeJsonLS(OFFLINE_QUEUE_KEY, queue);
+            if (!writeJsonLS(OFFLINE_QUEUE_KEY, queue)) return null;
             updateOfflineBanner();
             window.dispatchEvent(new CustomEvent('mt:offline-queue-changed'));
+            return true;
         },
         saveDashboardCache(data) {
             writeJsonLS(DASHBOARD_CACHE_KEY, { savedAt: Date.now(), data });
@@ -1028,7 +815,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!reachable) {
                     isPcOffline = true;
                     if (!silent) {
-                        toast('Chưa kết nối được PC — hãy bật Money Tracker trên PC cùng Wi-Fi rồi bấm thử lại!', 'warning');
+                        toast('Chưa kết nối được máy chủ. Hãy kiểm tra mạng và thử lại.', 'warning');
                     }
                     return false;
                 }
@@ -1038,7 +825,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!queue.length) {
                     updateOfflineBanner();
                     if (!silent) {
-                        toast('Đã kết nối lại PC! Không có giao dịch chờ đồng bộ.', 'success');
+                        toast('Đã kết nối lại! Không có giao dịch chờ đồng bộ.', 'success');
                     }
                     window.mtRefreshData?.();
                     return true;
@@ -1062,22 +849,24 @@ document.addEventListener('DOMContentLoaded', () => {
                             tags: item.tags
                         })
                     });
-                    if (!res.ok) {
+                    if (!res.ok || !(await res.json()).success) {
                         throw new Error(`HTTP ${res.status}`);
                     }
                     // Immediately pop synced item so retries never duplicate
                     const remaining = this.getQueue().filter(q => q.client_id !== item.client_id);
-                    writeJsonLS(OFFLINE_QUEUE_KEY, remaining);
+                    if (!writeJsonLS(OFFLINE_QUEUE_KEY, remaining)) {
+                        throw new Error('Không thể cập nhật hàng đợi');
+                    }
                     synced++;
                 }
 
-                toast(`Đã đồng bộ thành công ${synced} giao dịch về PC!`, 'success');
+                toast(`Đã đồng bộ thành công ${synced} giao dịch!`, 'success');
                 updateOfflineBanner();
                 window.mtRefreshData?.();
                 return true;
             } catch (err) {
                 console.error('Offline sync error:', err);
-                if (!silent) toast('Đồng bộ chưa xong, sẽ tự thử lại khi PC ổn định.', 'warning');
+                if (!silent) toast('Đồng bộ chưa xong, sẽ tự thử lại khi kết nối ổn định.', 'warning');
                 return false;
             } finally {
                 isSyncingQueue = false;

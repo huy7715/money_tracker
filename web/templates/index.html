@@ -93,18 +93,18 @@
                     <a href="#sec-networth">Tài sản ròng</a>
                     <a href="#goals-showcase">Mục tiêu</a>
                 </nav>
-                <button type="button" id="open-nearby-food" class="nearby-food-trigger" aria-haspopup="dialog">
-                    <i class="fas fa-utensils" aria-hidden="true"></i> Ăn gì gần đây?
-                </button>
             </header>
 
             <main>
+                {% if backup_failed %}
+                <p role="alert">Sao lưu tự động thất bại. Hãy tải bản sao thủ công và kiểm tra dung lượng máy chủ.</p>
+                {% endif %}
                 <!-- Offline / Pending Sync Banner (only shown when PC is offline or queued offline transactions exist) -->
                 <div id="offline-sync-banner" class="offline-sync-banner" style="display: none;">
                     <div class="osb-info">
                         <span id="offline-sync-status">Đang ở chế độ Offline</span>
                     </div>
-                    <button type="button" id="offline-sync-now-btn" class="osb-btn">Đồng bộ về PC</button>
+                    <button type="button" id="offline-sync-now-btn" class="osb-btn">Đồng bộ ngay</button>
                 </div>
 
                 <!-- 1. MOST USED: Quick Add Transaction (compact 2-column grid right at top) -->
@@ -780,6 +780,14 @@
                         <input type="text" id="asset-auto" placeholder="0" autocomplete="off">
                     </div>
 
+                    <div class="form-group">
+                        <label for="contribution-source">Nguồn góp tiền hàng tháng</label>
+                        <select id="contribution-source">
+                            <option value="">Tạm dừng tự động góp</option>
+                        </select>
+                        <small>Chọn nguồn và nhập số tiền để bắt đầu từ tháng sau. App ghi nhận chuyển tiền khi bạn mở trang tổng quan, nếu nguồn đủ số dư. Không chuyển tiền tại ngân hàng.</small>
+                    </div>
+
                     <!-- Fund Certificate Specific -->
                     <div id="fund-details"
                         style="display: none; border-top: 1px dashed #e5e7eb; margin-top: 1rem; padding-top: 1rem;">
@@ -1028,7 +1036,7 @@
             <span class="close-btn" id="close-mobile-connect-btn" aria-label="Đóng">&times;</span>
             <h3 style="margin-bottom: 0.5rem;">Mở Money Tracker Trên Android</h3>
             <p style="font-size: 0.85rem; color: #6b7280; margin-bottom: 1rem;">
-                Quét mã QR hoặc nhập link bên dưới trên <strong>Chrome Android</strong> (cùng Wi-Fi với PC), rồi chọn <b>⋮ → Thêm vào màn hình chính</b> để cài như app thật!
+                Quét mã QR hoặc nhập link bên dưới trên <strong>Chrome Android</strong>, rồi chọn <b>⋮ → Thêm vào màn hình chính</b> để cài như app thật!
             </p>
             <div id="mobile-qr-box" style="display:flex; justify-content:center; margin: 0.75rem 0;">
                 <img id="mobile-qr-img" alt="QR Code kết nối điện thoại" width="200" height="200"
@@ -1043,76 +1051,12 @@
                 Tailscale (dùng 4G/5G mọi nơi): <strong id="mobile-tailscale-url"></strong>
             </div>
             <p style="font-size: 0.78rem; color: #6b7280; margin-top: 1rem; text-align: left; line-height: 1.5;">
-                • <b>Lần đầu tiên:</b> Mở link trên Chrome Android khi PC đang bật, chọn <b>⋮ → Thêm vào màn hình chính</b> để lưu cache offline.<br>
-                • <b>Khi tắt PC / ra ngoài:</b> Mở icon Money Tracker trên Android vẫn nhập chi tiêu bình thường — giao dịch sẽ lưu tạm trên điện thoại.<br>
-                • <b>Khi về nhà bật PC:</b> Mở lại app trên điện thoại sẽ <b>tự động đồng bộ</b> (hoặc bấm nút <b>Đồng bộ về PC</b>) đẩy toàn bộ về <code>money_tracker.db</code>.
+                • <b>Lần đầu tiên:</b> Mở ứng dụng qua HTTPS khi có mạng và chọn <b>Thêm vào màn hình chính</b>.<br>
+                • <b>Khi mất kết nối:</b> Giao dịch mới được lưu tạm trên thiết bị. Đừng xóa dữ liệu trình duyệt khi còn giao dịch chờ.<br>
+                • <b>Khi có mạng:</b> Mở lại ứng dụng để tự đồng bộ hoặc bấm <b>Đồng bộ ngay</b>.
             </p>
         </div>
     </div>
-
-    <dialog id="nearby-food-dialog" class="nearby-food-dialog" aria-labelledby="nearby-food-title"
-        data-default-area="{{ food_default_area }}">
-        <div class="nearby-food-heading">
-            <h2 id="nearby-food-title">Ăn gì gần đây?</h2>
-            <form method="dialog">
-                <button type="submit" class="nearby-food-secondary" aria-label="Đóng">&times;</button>
-            </form>
-        </div>
-        <form id="nearby-food-form" class="nearby-food-form">
-            <div>
-                <label for="nearby-food-choice">Bạn muốn ăn gì?</label>
-                <div class="nearby-food-row">
-                    <select id="nearby-food-choice" autofocus>
-                        <option value="Quán ăn">Tất cả quán ăn</option>
-                        <option>Phở</option>
-                        <option>Cơm tấm</option>
-                        <option>Bún bò</option>
-                        <option>Bánh mì</option>
-                        <option>Quán chay</option>
-                        <option>Quán cà phê</option>
-                        <option>Tiệm bánh</option>
-                    </select>
-                    <button type="button" id="nearby-food-suggest" class="nearby-food-secondary">Gợi ý món</button>
-                </div>
-            </div>
-            <div>
-                <label for="nearby-food-area">Khu vực tìm kiếm</label>
-                <input type="text" id="nearby-food-area" maxlength="160" autocomplete="off"
-                    placeholder="{{ food_default_area or 'Nhập địa chỉ hoặc khu vực' }}">
-                <button type="button" id="nearby-food-locate" class="nearby-food-secondary nearby-food-locate">
-                    <i class="fas fa-location-dot" aria-hidden="true"></i> Dùng vị trí hiện tại
-                </button>
-            </div>
-            <div class="nearby-food-filters">
-                <div>
-                    <label for="nearby-food-radius">Bán kính (km)</label>
-                    <input type="number" id="nearby-food-radius" min="1" max="10" step="0.5" value="4" required>
-                </div>
-                <div>
-                    <label for="nearby-food-price">Giá tối đa (₫)</label>
-                    <input type="number" id="nearby-food-price" min="1" max="10000000" step="1" placeholder="Không giới hạn">
-                </div>
-            </div>
-            <button type="submit" id="nearby-food-search">Tìm quán</button>
-        </form>
-        <p id="nearby-food-status" role="status" class="nearby-food-status">
-            {% if food_default_area %}Để trống khu vực để dùng địa chỉ mặc định.{% endif %}
-            Bộ lọc giá chỉ hiển thị quán có mức giá phù hợp do Google cung cấp.
-        </p>
-        <section id="nearby-food-results" aria-label="Quán tìm được" hidden>
-            <p class="nearby-food-attribution" translate="no">Google Maps</p>
-            <ul id="nearby-food-list" class="nearby-food-list"></ul>
-        </section>
-        <a id="nearby-food-maps" class="nearby-food-maps" target="_blank" rel="noopener noreferrer"
-            href="https://www.google.com/maps/search/?api=1&amp;query=Qu%C3%A1n+%C4%83n">
-            Tìm trực tiếp trên Google Maps <span aria-hidden="true">↗</span>
-        </a>
-        <p class="nearby-food-privacy">
-            Khi tìm quán, khu vực hoặc vị trí được gửi tới Google.
-            <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener noreferrer">Điều khoản Google Maps</a>
-            · <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Quyền riêng tư</a>
-        </p>
-    </dialog>
 
     <!-- Mobile Bottom Navigation Bar (Android App Feel — only visible on screens <= 768px) -->
     <nav class="mobile-bottom-nav" aria-label="Điều hướng di động">

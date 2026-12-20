@@ -9,7 +9,8 @@
 import os
 import sys
 
-HOME = '/home/huy7715'
+HOME = os.path.expanduser('~')
+os.environ['MT_CLOUD'] = '1'
 if HOME not in sys.path:
     sys.path.insert(0, HOME)
 

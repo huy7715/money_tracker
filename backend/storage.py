@@ -48,6 +48,13 @@ class Storage:
                 )
             ''')
             
+            # Keep receipts after deletion so delayed retries cannot restore deleted rows.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS transaction_receipts (
+                    client_id TEXT PRIMARY KEY
+                )
+            ''')
+
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS budgets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +144,8 @@ class Storage:
             # Migration: Add new asset tracking columns if missing
             cursor.execute("PRAGMA table_info(assets)")
             asset_columns = [col[1] for col in cursor.fetchall()]
+            if 'contribution_source_id' not in asset_columns:
+                cursor.execute("ALTER TABLE assets ADD COLUMN contribution_source_id INTEGER")
             if 'units' not in asset_columns:
                 cursor.execute("ALTER TABLE assets ADD COLUMN units REAL DEFAULT 0")
             if 'purchase_price' not in asset_columns:
@@ -297,16 +306,31 @@ class Storage:
             
             conn.commit()
 
-    def add_transaction(self, transaction: Transaction):
+    def add_transaction(self, transaction: Transaction, tags=None, client_id=None):
+        """Commit the receipt, transaction, tags and balance as one SQLite write."""
         with self._conn() as conn:
             cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO transactions (amount, category, type, description, date, asset_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ''', (transaction.amount, transaction.category, transaction.type, transaction.description, transaction.date, transaction.asset_id))
-            transaction.id = cursor.lastrowid
+            if client_id:
+                cursor.execute('INSERT OR IGNORE INTO transaction_receipts (client_id) VALUES (?)', (client_id,))
+                if not cursor.rowcount:
+                    return None
+            self._insert_transaction(cursor, transaction, tags)
             conn.commit()
             return transaction
+
+    def _insert_transaction(self, cursor, transaction, tags=None):
+        if transaction.asset_id is not None:
+            delta = -transaction.amount if transaction.type == 'expense' else transaction.amount
+            cursor.execute('UPDATE assets SET amount = amount + ? WHERE id = ?', (delta, transaction.asset_id))
+            if not cursor.rowcount:
+                raise ValueError('Tài sản không tồn tại')
+        cursor.execute('''
+            INSERT INTO transactions (amount, category, type, description, date, asset_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (transaction.amount, transaction.category, transaction.type, transaction.description, transaction.date, transaction.asset_id))
+        transaction.id = cursor.lastrowid
+        if tags:
+            self._set_transaction_tags(cursor, transaction.id, tags)
 
     def get_transactions(self):
         with self._conn() as conn:
@@ -596,6 +620,7 @@ class Storage:
                     "start_date": row["start_date"],
                     "end_date": row["end_date"],
                     "auto_contribution": row["auto_contribution"],
+                    "contribution_source_id": row["contribution_source_id"],
                     "last_updated_month": row["last_updated_month"],
                     "units": row["units"] if "units" in row.keys() else 0,
                     "purchase_price": row["purchase_price"] if "purchase_price" in row.keys() else 0,
@@ -622,6 +647,7 @@ class Storage:
                 "start_date": row["start_date"],
                 "end_date": row["end_date"],
                 "auto_contribution": row["auto_contribution"],
+                "contribution_source_id": row["contribution_source_id"],
                 "last_updated_month": row["last_updated_month"],
                 "units": row["units"] if "units" in keys else 0,
                 "purchase_price": row["purchase_price"] if "purchase_price" in keys else 0,
@@ -659,33 +685,79 @@ class Storage:
             ''', (next_month,))
             return {row['asset_id']: float(row['adjustment'] or 0.0) for row in cursor.fetchall()}
     
-    def add_asset(self, name, type, amount, interest_rate=0, term_months=0, start_date=None, end_date=None, auto_contribution=0, last_updated_month=None, units=0, purchase_price=0, current_nav=0, classification=None):
+    @staticmethod
+    def _validate_schedule(cursor, amount, source, target=None):
+        if not math.isfinite(float(amount)) or float(amount) < 0:
+            raise ValueError('Số tiền đóng góp không hợp lệ')
+        if not source or not float(amount):
+            return None
+        source = int(source)
+        if source == target or not cursor.execute(
+            "SELECT 1 FROM assets WHERE id=? AND type IN ('Cash','Bank','Other')", (source,)
+        ).fetchone():
+            raise ValueError('Tài khoản nguồn không hợp lệ')
+        return source
+
+    def process_contributions(self, day):
+        """Post at most one linked transfer per eligible fund and month."""
+        month = day[:7]
+        processed = False
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute('BEGIN IMMEDIATE')
+            funds = cursor.execute("""
+                SELECT f.* FROM assets f JOIN assets src ON src.id=f.contribution_source_id
+                WHERE f.auto_contribution > 0 AND src.type IN ('Cash','Bank','Other')
+                AND COALESCE(f.last_updated_month, '') < ?
+                AND COALESCE(f.start_date, '') <= ?
+                AND (COALESCE(f.end_date, '') = '' OR f.end_date >= ?)
+                ORDER BY f.id
+            """, (month, day, day)).fetchall()
+            for fund in funds:
+                source = fund['contribution_source_id']
+                available = cursor.execute('SELECT amount FROM assets WHERE id=?', (source,)).fetchone()[0]
+                if available < fund['auto_contribution']:
+                    continue
+                self._insert_transfer(cursor, fund['auto_contribution'], source, fund['id'],
+                                      f"Auto-deposit to {fund['name']}", day + ' 00:00:01', 'contribution')
+                cursor.execute('UPDATE assets SET last_updated_month=? WHERE id=?', (month, fund['id']))
+                processed = True
+            conn.commit()
+        return processed
+
+    def add_asset(self, name, type, amount, interest_rate=0, term_months=0, start_date=None, end_date=None, auto_contribution=0, last_updated_month=None, units=0, purchase_price=0, current_nav=0, classification=None, source_asset_id=None, contribution_source_id=None):
+        funded = bool(source_asset_id) and float(amount) != 0
         if not classification:
             classification = 'liability' if type in ('Credit Card', 'Loan', 'Debt') else 'asset'
         with self._conn() as conn:
             cursor = conn.cursor()
+            source = self._validate_schedule(cursor, auto_contribution, contribution_source_id)
             try:
                 cursor.execute('''
-                    INSERT INTO assets (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, classification)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, classification))
-                new_id = cursor.lastrowid
-                conn.commit()
-                return new_id
+                    INSERT INTO assets (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, classification, contribution_source_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (name, type, 0 if funded else amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, classification, source))
             except sqlite3.IntegrityError:
                 return None
+            new_id = cursor.lastrowid
+            if funded:
+                self._insert_transfer(cursor, amount, source_asset_id, new_id,
+                                      f'Initial funding for {name}', start_date or datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            conn.commit()
+            return new_id
 
-    def update_asset(self, asset_id, name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units=0, purchase_price=0, current_nav=0, classification=None):
+    def update_asset(self, asset_id, name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units=0, purchase_price=0, current_nav=0, classification=None, contribution_source_id=None):
         if not classification:
             classification = 'liability' if type in ('Credit Card', 'Loan', 'Debt') else 'asset'
         with self._conn() as conn:
             cursor = conn.cursor()
+            source = self._validate_schedule(cursor, auto_contribution, contribution_source_id, asset_id)
             try:
                 cursor.execute('''
                     UPDATE assets 
-                    SET name = ?, type = ?, amount = ?, interest_rate = ?, term_months = ?, start_date = ?, end_date = ?, auto_contribution = ?, last_updated_month = ?, units = ?, purchase_price = ?, current_nav = ?, classification = ?
+                    SET name = ?, type = ?, amount = ?, interest_rate = ?, term_months = ?, start_date = ?, end_date = ?, auto_contribution = ?, last_updated_month = CASE WHEN contribution_source_id IS NULL AND ? IS NOT NULL THEN ? ELSE last_updated_month END, units = ?, purchase_price = ?, current_nav = ?, classification = ?, contribution_source_id = ?
                     WHERE id = ?
-                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, last_updated_month, units, purchase_price, current_nav, classification, asset_id))
+                ''', (name, type, amount, interest_rate, term_months, start_date, end_date, auto_contribution, source, last_updated_month, units, purchase_price, current_nav, classification, source, asset_id))
                 conn.commit()
                 return True
             except sqlite3.IntegrityError:
@@ -695,6 +767,7 @@ class Storage:
         with self._conn() as conn:
             cursor = conn.cursor()
             cursor.execute("UPDATE transactions SET asset_id = NULL WHERE asset_id = ?", (asset_id,))
+            cursor.execute("UPDATE assets SET contribution_source_id=NULL WHERE contribution_source_id=?", (asset_id,))
             cursor.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
             conn.commit()
             return True
@@ -1602,22 +1675,24 @@ class Storage:
         }
         return transactions, summary
 
-    def checkpoint_wal(self):
-        """Flush WAL frames into the main SQLite file (e.g. before a file backup)."""
-        with self._conn() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-
     # ========== Linked Transfers ==========
-    def add_transfer_link(self, outflow_tx_id, inflow_tx_id, kind='funds_movement'):
+    def transfer(self, amount, source, target, description, date, kind):
         with self._conn() as conn:
-            cursor = conn.cursor()
-            now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            cursor.execute('''
-                INSERT INTO transfers (outflow_tx_id, inflow_tx_id, kind, created_at)
-                VALUES (?, ?, ?, ?)
-            ''', (outflow_tx_id, inflow_tx_id, kind, now))
+            self._insert_transfer(conn.cursor(), amount, source, target, description, date, kind)
             conn.commit()
-            return cursor.lastrowid
+
+    def _insert_transfer(self, cursor, amount, source, target, description, date, kind='funds_movement'):
+        amount = float(amount)
+        if not math.isfinite(amount) or amount <= 0 or int(source) == int(target):
+            raise ValueError('Số tiền phải dương và hai tài sản phải khác nhau')
+        outflow = Transaction(amount, 'Transfer', 'expense', f'Transfer Out: {description}', date, int(source))
+        inflow = Transaction(amount, 'Transfer', 'income', f'Transfer In: {description}', date, int(target))
+        self._insert_transaction(cursor, outflow)
+        self._insert_transaction(cursor, inflow)
+        cursor.execute('''
+            INSERT INTO transfers (outflow_tx_id, inflow_tx_id, kind, created_at)
+            VALUES (?, ?, ?, ?)
+        ''', (outflow.id, inflow.id, kind, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
 
     def get_transfer_by_tx_id(self, tx_id):
         with self._conn() as conn:
@@ -1727,6 +1802,13 @@ class Storage:
             return [dict(row) for row in cursor.fetchall()]
 
     def set_transaction_tags(self, tx_id, tag_names):
+        with self._conn() as conn:
+            tags = self._set_transaction_tags(conn.cursor(), tx_id, tag_names)
+            conn.commit()
+            return tags
+
+    @staticmethod
+    def _set_transaction_tags(cursor, tx_id, tag_names):
         clean_tags = []
         seen = set()
         for raw in (tag_names or []):
@@ -1735,18 +1817,15 @@ class Storage:
                 seen.add(name.lower())
                 clean_tags.append(name)
 
-        with self._conn() as conn:
-            cursor = conn.cursor()
-            cursor.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', (tx_id,))
-            for name in clean_tags:
-                cursor.execute('INSERT OR IGNORE INTO tags (name) VALUES (?)', (name,))
-                cursor.execute('SELECT id FROM tags WHERE name = ?', (name,))
-                tag_id = cursor.fetchone()['id']
-                cursor.execute(
-                    'INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)',
-                    (tx_id, tag_id)
-                )
-            conn.commit()
+        cursor.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', (tx_id,))
+        for name in clean_tags:
+            cursor.execute('INSERT OR IGNORE INTO tags (name) VALUES (?)', (name,))
+            cursor.execute('SELECT id FROM tags WHERE name = ?', (name,))
+            tag_id = cursor.fetchone()['id']
+            cursor.execute(
+                'INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)',
+                (tx_id, tag_id)
+            )
         return clean_tags
 
     def add_tag_to_transactions(self, tx_ids, tag_name):

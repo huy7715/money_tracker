@@ -93,6 +93,7 @@ check('colloquial 1cu5 -> 1.500.000', evaluate('1cu5'), 1500000);
 check('colloquial 1củ5 -> 1.500.000', evaluate('1củ5'), 1500000);
 check('colloquial 2lit5 -> 250.000', evaluate('2lit5'), 250000);
 check('colloquial 2xị5 -> 250.000', evaluate('2xị5'), 250000);
+check('formatted asset balance', evaluate('1.500.000đ'), 1500000);
 check('exact VND 500đ -> 500', evaluate('500đ'), 500);
 check('exact VND 1500d -> 1.500', evaluate('1500d'), 1500);
 check('exact VND 500vnd -> 500', evaluate('500vnd'), 500);

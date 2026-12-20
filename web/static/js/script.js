@@ -228,7 +228,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (deleteOfflineBtn) {
                 const clientId = deleteOfflineBtn.dataset.clientId;
                 if (clientId && window.mtOffline) {
-                    window.mtOffline.removeQueued(clientId);
+                    if (!window.mtOffline.removeQueued(clientId)) {
+                        showToast('Không thể xóa giao dịch lưu tạm', 'error');
+                        return;
+                    }
                     showToast('Đã xóa giao dịch lưu tạm', 'info');
                 }
                 return;
@@ -544,7 +547,7 @@ document.addEventListener('DOMContentLoaded', () => {
         input.addEventListener('blur', function () {
             const val = evaluateAmountExpression(this.value);
             if (val > 0) {
-                this.value = formatVND(val);
+                this.value = val < 1000 ? val + 'đ' : formatVND(val);
             }
             if (previewEl) previewEl.textContent = '';
         });
@@ -766,14 +769,20 @@ document.addEventListener('DOMContentLoaded', () => {
             tags: txTagsInput ? txTagsInput.value : ''
         };
 
+        const queueOffline = () => {
+            if (!window.mtOffline.enqueue(data)) {
+                showToast('Không lưu được trên thiết bị. Kiểm tra dung lượng và kết nối trước khi thử lại.', 'error');
+                return;
+            }
+            EL.form.reset();
+            categoryManuallyChosen = false;
+            clearCategorySuggestion();
+            showToast('Đã lưu tạm trên thiết bị. Giao dịch sẽ đồng bộ khi có kết nối.', 'warning', 3500);
+        };
+
         try {
-            // Fast path: if PC is already known offline, queue immediately (0 ms delay!)
-            if (window.mtOffline && window.mtOffline.isOffline()) {
-                window.mtOffline.enqueue(data);
-                EL.form.reset();
-                categoryManuallyChosen = false;
-                clearCategorySuggestion();
-                showToast('PC đang tắt — đã lưu tạm trên điện thoại!', 'warning', 3000);
+            if (window.mtOffline?.isOffline()) {
+                queueOffline();
                 return;
             }
 
@@ -800,17 +809,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 const selectedMonth = EL.monthSelector ? EL.monthSelector.value : null;
                 fetchData(selectedMonth);
             } else {
-                showToast('Không thể thêm giao dịch', 'error');
+                const result = await response.json().catch(() => null);
+                showToast(result?.error || 'Không thể thêm giao dịch', 'error');
             }
         } catch (error) {
             // PC is offline / unreachable -> save safely to local offline queue on the phone!
             if (window.mtOffline && amountIndex > 0 && category) {
                 window.mtOffline.setOfflineState(true);
-                window.mtOffline.enqueue(data);
-                EL.form.reset();
-                categoryManuallyChosen = false;
-                clearCategorySuggestion();
-                showToast('PC đang tắt — đã lưu tạm trên điện thoại (tự đồng bộ khi bật PC)!', 'warning', 3500);
+                queueOffline();
             } else {
                 console.error('Error:', error);
                 showToast('Đã xảy ra lỗi kết nối', 'error');
@@ -1243,6 +1249,10 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const url = `/api/data?month=${effectiveMonth}`;
             const response = await fetch(url, { signal });
+            if (response.status === 401) {
+                window.location.replace('/login');
+                return;
+            }
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
 
@@ -2173,13 +2183,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 card.innerHTML = `
                     <div class="asset-actions">
-                        <button class="asset-action-btn edit-asset-btn" data-asset-raw='${JSON.stringify(a).replace(/'/g, "&apos;")}' title="Edit">
+                        <button class="asset-action-btn edit-asset-btn" title="Edit">
                             <i class="fas fa-pen"></i>
                         </button>
                     </div>
-                    <div class="asset-type" style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.9;">${getAssetIcon(a.type)} ${a.type}</div>
-                    <div class="asset-name" style="font-size: 1.1rem; font-weight: 700; margin: 0.2rem 0;">${a.name}</div>
+                    <div class="asset-type" style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.9;">${getAssetIcon(a.type)} ${escapeHtml(a.type)}</div>
+                    <div class="asset-name" style="font-size: 1.1rem; font-weight: 700; margin: 0.2rem 0;">${escapeHtml(a.name)}</div>
                     <div class="asset-amount" style="font-size: 1.4rem; font-weight: 800; font-family: 'IBM Plex Sans', sans-serif;">${formatVND(a.amount)} ₫</div>
+                    ${a.auto_contribution > 0 ? `<small>${a.contribution_source_id ? formatVND(a.auto_contribution) + ' ₫/tháng' : 'Góp tự động đang tạm dừng'}</small>` : ''}
                     ${extraValue}
                     ${footerInfo}
                     ${progressBar}
@@ -2188,8 +2199,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Add click listener to the pen
                 card.querySelector('.edit-asset-btn').onclick = (e) => {
                     e.stopPropagation();
-                    const rawData = e.currentTarget.getAttribute('data-asset-raw');
-                    editAsset(JSON.parse(rawData));
+                    editAsset(a);
                 };
 
                 container.appendChild(card);
@@ -2244,11 +2254,21 @@ document.addEventListener('DOMContentLoaded', () => {
                     EL.assetSelect.appendChild(opt);
                 });
             }
-            if (EL.assetsLoading) EL.assetsLoading.textContent = 'Đang offline (hiển thị khi bật PC).';
+            if (EL.assetsLoading) EL.assetsLoading.textContent = 'Tài sản sẽ hiển thị khi kết nối lại.';
         }
     }
 
     // Asset Management
+    function selectContributionSource(asset = {}) {
+        const select = document.getElementById('contribution-source');
+        const funding = document.getElementById('asset-source-id');
+        select.length = 1;
+        for (const option of Array.from(funding.options).slice(1)) {
+            if (option.value !== String(asset.id)) select.add(option.cloneNode(true));
+        }
+        select.value = String(asset.contribution_source_id || '');
+    }
+
     window.openAssetModal = () => {
         const modal = document.getElementById('asset-modal');
         const form = document.getElementById('asset-form');
@@ -2256,6 +2276,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (modal) {
             modal.style.display = 'block';
             form.reset();
+            selectContributionSource();
+            document.getElementById('funding-source-group').style.display = 'block';
+            document.getElementById('fund-details').style.display = 'none';
             document.getElementById('asset-id').value = '';
             document.getElementById('delete-asset-btn').style.display = 'none';
         }
@@ -2276,12 +2299,13 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('asset-type').value = asset.type;
 
             // Format amount
-            document.getElementById('asset-amount').value = formatVND(asset.amount);
+            document.getElementById('asset-amount').value = formatVND(asset.current_amount ?? asset.amount) + 'đ';
+            selectContributionSource(asset);
 
             document.getElementById('asset-interest').value = asset.interest_rate || '';
             document.getElementById('asset-start-date').value = asset.start_date || '';
             document.getElementById('asset-end-date').value = asset.end_date || '';
-            document.getElementById('asset-auto').value = asset.auto_contribution ? formatVND(asset.auto_contribution) : '';
+            document.getElementById('asset-auto').value = asset.auto_contribution ? formatVND(asset.auto_contribution) + 'đ' : '';
 
             // Fund Details
             const fundDiv = document.getElementById('fund-details');
@@ -2345,6 +2369,7 @@ document.addEventListener('DOMContentLoaded', () => {
             start_date: document.getElementById('asset-start-date').value || null,
             end_date: document.getElementById('asset-end-date').value || null,
             auto_contribution: getFullAmount(autoInput),
+            contribution_source_id: document.getElementById('contribution-source').value || null,
             source_asset_id: document.getElementById('asset-source-id')?.value || null,
             units: parseFloat(document.getElementById('asset-units')?.value) || 0,
             purchase_price: getFullAmount(document.getElementById('asset-purchase-price')),

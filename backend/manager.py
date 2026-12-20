@@ -32,7 +32,7 @@ class FinanceManager:
                 return rule
         return None
 
-    def add_transaction(self, amount, category, type, description, date=None, asset_id=None, tags=None):
+    def add_transaction(self, amount, category, type, description, date=None, asset_id=None, tags=None, client_id=None):
         if not date:
             date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -50,70 +50,17 @@ class FinanceManager:
             asset_id=asset_id
         )
         
-        # Save transaction
-        new_transaction = self.storage.add_transaction(transaction)
-
         # Attach explicit tags + any rule tag
         tag_list = list(tags) if tags else []
         if matched_rule and matched_rule.get('add_tag'):
             tag_list.append(matched_rule['add_tag'])
-        if tag_list and new_transaction.id:
-            self.storage.set_transaction_tags(new_transaction.id, tag_list)
-        
-        # If asset_id provided, update asset balance
-        if asset_id:
-            try:
-                # Get current asset details directly by ID
-                asset = self.storage.get_asset_by_id(int(asset_id))
-                if not asset:
-                    print(f"Warning: Asset {asset_id} not found, skipping balance update")
-                    return new_transaction
-                    
-                if type == 'expense':
-                    new_balance = asset['amount'] - transaction.amount
-                else:  # income
-                    new_balance = asset['amount'] + transaction.amount
-                    
-                # Update balance (preserving last_updated_month if exists)
-                self.storage.update_asset_balance(asset['id'], new_balance, asset.get('last_updated_month'))
-            except (KeyError, ValueError, TypeError) as e:
-                print(f"Error updating asset balance for asset {asset_id}: {type(e).__name__}: {e}")
-                # Don't fail the transaction, just log the error
-            except Exception as e:
-                print(f"Unexpected error updating asset balance: {type(e).__name__}: {e}")
-                # Re-raise unexpected errors
-                raise
-                
-        return new_transaction
+        return self.storage.add_transaction(transaction, tags=tag_list, client_id=client_id)
 
     def transfer(self, amount, from_asset_id, to_asset_id, description, date=None, kind='funds_movement'):
         if not date:
             date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
-        # 1. Create Expense Transaction for source asset
-        outflow = self.add_transaction(
-            amount=amount,
-            category="Transfer",
-            type="expense",
-            description=f"Transfer Out: {description}",
-            date=date,
-            asset_id=from_asset_id
-        )
-        
-        # 2. Create Income Transaction for destination asset
-        inflow = self.add_transaction(
-            amount=amount,
-            category="Transfer",
-            type="income",
-            description=f"Transfer In: {description}",
-            date=date,
-            asset_id=to_asset_id
-        )
-
-        # 3. Link both legs atomically in transfers table
-        if outflow.id and inflow.id:
-            self.storage.add_transfer_link(outflow.id, inflow.id, kind=kind)
-        
+        self.storage.transfer(amount, from_asset_id, to_asset_id, description, date, kind)
         return True
 
     def get_recent_transactions(self, month=None):
@@ -456,6 +403,7 @@ class FinanceManager:
             for asset in assets:
                 adjustment = adjustments.get(asset['id'], 0.0)
                 # Balance(Month) = CurrentBalance - ChangesMadeAfterMonth
+                asset['current_amount'] = asset['amount']
                 asset['amount'] = asset['amount'] - adjustment
                 
         return assets
@@ -497,40 +445,6 @@ class FinanceManager:
                     goal['current_amount'] = calc_val
                 
         return goals
-
-    def check_recurring_contributions(self, real_current_month):
-        """
-        Check and process auto-contributions for the given month (YYYY-MM).
-        Only triggers if last_updated_month < real_current_month.
-        """
-        assets = self.storage.get_assets()
-        any_processed = False
-        for asset in assets:
-            if asset.get('auto_contribution', 0) > 0:
-                last_month = asset['last_updated_month']
-                
-                # If never updated or older than real current month
-                if not last_month or last_month < real_current_month:
-                    # Perform Contribution
-                    print(f"Processing recurring contribution for {asset['name']} in {real_current_month}")
-                    
-                    # 1. Add Transaction (Linked to asset)
-                    # NOTE: add_transaction() already updates asset balance when asset_id is provided
-                    self.add_transaction(
-                        amount=asset['auto_contribution'],
-                        category="Savings",
-                        type="expense",
-                        description=f"Auto-deposit to {asset['name']}",
-                        date=f"{real_current_month}-01 00:00:01",
-                        asset_id=asset['id']
-                    )
-                    
-                    # 2. Update last_updated_month only (balance already updated by add_transaction)
-                    updated_asset = self.storage.get_asset_by_id(asset['id'])
-                    if updated_asset:
-                        self.storage.update_asset_balance(asset['id'], updated_asset['amount'], real_current_month)
-                    any_processed = True
-        return any_processed
 
     def get_available_months(self):
         return self.storage.get_available_months()

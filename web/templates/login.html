@@ -116,6 +116,21 @@
             <button type="submit">Mở Khóa</button>
         </form>
     </div>
+    <script>
+        // Clear financial snapshots on logout, keeping unsynced entries for the next login.
+        try {
+            localStorage.removeItem('mt_cache_dashboard_v1');
+            localStorage.removeItem('mt_cache_assets_v1');
+        } catch (error) {
+            console.warn('Cannot clear dashboard cache', error);
+        }
+        if ('caches' in window) {
+            caches.keys().then(names => Promise.all(names
+                .filter(name => name.startsWith('money-tracker-pwa-'))
+                .map(async name => (await caches.open(name)).delete('/'))))
+                .catch(error => console.warn('Cannot clear offline page', error));
+        }
+    </script>
 </body>
 
 </html>

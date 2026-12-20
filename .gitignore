@@ -11,3 +11,11 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+*.db-wal
+*.db-shm
+*.db-journal
+.venv/
+.env.*
+!.env.example
+*.db.gz
+*.db.backups/

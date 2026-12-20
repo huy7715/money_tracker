@@ -1,4 +1,4 @@
-const CACHE_NAME = 'money-tracker-pwa-v7';
+const CACHE_NAME = 'money-tracker-pwa-v8';
 const PRECACHE_URLS = __PRECACHE_URLS__;
 
 function fetchWithTimeout(request, timeoutMs = 2000) {
@@ -34,7 +34,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) =>
-            Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+            Promise.all(keys.filter((k) => k.startsWith('money-tracker-pwa-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
         ).then(() => self.clients.claim())
     );
 });
@@ -67,13 +67,13 @@ self.addEventListener('fetch', (event) => {
     if (isSameOriginStatic || isCdnAsset) {
         event.respondWith(
             caches.open(CACHE_NAME).then((cache) =>
-                cache.match(req).then((exact) => exact || cache.match(req, { ignoreSearch: true })).then((cached) => {
+                cache.match(req).then((cached) => {
                     const networkFetch = fetchWithTimeout(req, 3000).then((resp) => {
                         if (resp && (resp.status === 200 || resp.type === 'opaque')) {
                             cache.put(req, resp.clone());
                         }
                         return resp;
-                    }).catch(() => cached);
+                    }).catch(() => cached || cache.match(req, { ignoreSearch: true }));
                     return cached || networkFetch;
                 })
             )
@@ -81,12 +81,12 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // HTML navigation (/, /reports): fast 2s network-first, instant cached app shell when PC is OFF!
-    if (req.mode === 'navigate' && url.origin === self.location.origin) {
+    // Only the dashboard can populate or use the offline shell.
+    if (req.mode === 'navigate' && url.origin === self.location.origin && url.pathname === '/') {
         event.respondWith(
             fetchWithTimeout(req, 2000)
                 .then((resp) => {
-                    if (resp && resp.status === 200) {
+                    if (resp && !resp.redirected && resp.status === 200) {
                         const copy = resp.clone();
                         caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
                     }
@@ -98,7 +98,7 @@ self.addEventListener('fetch', (event) => {
                             .then((c) => c || cache.match('/'))
                     ).then((fallback) =>
                         fallback || new Response(
-                            '<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;text-align:center;padding:3rem;background:#f8fafc;color:#1f2937"><h2>Chưa có bản lưu offline</h2><p>Hãy mở Money Tracker 1 lần khi PC đang bật để lưu sẵn bộ nhớ đệm offline trên điện thoại.</p><button onclick="location.reload()" style="padding:12px 24px;border:none;border-radius:10px;background:#6366f1;color:#fff;font-size:16px;font-weight:600">Thử lại</button></body></html>',
+                            '<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;text-align:center;padding:3rem;background:#f8fafc;color:#1f2937"><h2>Chưa có bản lưu offline</h2><p>Hãy mở Money Tracker khi có mạng để dùng ngoại tuyến.</p><button onclick="location.reload()" style="padding:12px 24px;border:none;border-radius:10px;background:#6366f1;color:#fff;font-size:16px;font-weight:600">Thử lại</button></body></html>',
                             { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
                         )
                     )
